@@ -193,6 +193,79 @@
 + if(!failed)scrollPager?.poke();
  }
  
+@@ -459,5 +572,5 @@
+   const known=new Map(items.map(item=>[item.id,item]));
+   const candidates=[...selected].filter(id=>/^(movie|tv)-\d+$/.test(id)).map(id=>known.get(id)||watched[id]||hiddenItems[id]||wishlist[id]).filter(Boolean);
+-  const ops=candidates.filter(item=>!maps[kind][item.id]).map(item=>({kind,item,active:true}));
++  const ops=candidates.filter(item=>!maps[kind][item.id]).map(item=>({kind,item:bulkMarkItem(item),active:true}));
+   if(!ops.length){status.textContent='Seçili yapımların durumu zaten güncel.';return}
+   busy=true;
+@@ -465,10 +578,8 @@
+   status.textContent=ops.length+' yapım işleniyor…';
+   paint();
+-  let processed=0;
++  const finished=new Set(),rejected=[];
+   const confirmed=[];
+   try{
+-   for(let start=0;start<ops.length;start+=100){
+-    const batch=ops.slice(start,start+100);
+-    const result=await checkedFetch('/api/marks-bulk',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ops:batch,userId:syncUser.id,onlyIfInactive:true})});
++   await submitBulkMarkGroups(ops,syncUser.id,async (batch,result)=>{
+     if(!Array.isArray(result.changed))throw Error('Sunucu güncellenen kayıtları doğrulamadı.');
+     const applied=new Map(result.changed.map(row=>[row.item_id,row.updated_at]));
+@@ -478,9 +589,11 @@
+      confirmed.push({...op,active:false,expectedUpdatedAt:applied.get(op.item.id)});
+     }
+-    processed+=batch.length;
+-   }
+-   status.textContent=confirmed.length+' yapım '+descriptions[kind]+'. '+(candidates.length-confirmed.length)+' yapım zaten bu durumdaydı.';
++    for(const op of batch)finished.add(op.item.id);
++    status.textContent=finished.size+' / '+ops.length+' yapım işlendi…';
++   },rejected);
++   status.textContent=confirmed.length+' yapım '+descriptions[kind]+'. '+(candidates.length-rejected.length-confirmed.length)+' yapım zaten bu durumdaydı.'+
++    (rejected.length?' '+rejected.length+' yapımın kaydı geçersiz. Bu yapımlar seçili kaldı.':'');
+   }catch{
+-   status.textContent=confirmed.length+' yapım '+descriptions[kind]+'. '+(ops.length-processed)+' yapımın sonucu doğrulanamadı.';
++   status.textContent=confirmed.length+' yapım '+descriptions[kind]+'. '+(ops.length-finished.size)+' yapımın kaydı onaylanmadı. Kalan seçimle yeniden deneyebilirsin.';
+   }finally{
+    lastAction={id:crypto.randomUUID(),at:Date.now(),summary:status.textContent,ops:confirmed};
+@@ -494,6 +607,8 @@
+    if(typeof perdeUpdateCountsAfterMarks==='function')perdeUpdateCountsAfterMarks();
+    window.PerdeFeatures?.marksChanged?.();
+-   reset();
++   selected.clear();
++   for(const op of ops)if(!finished.has(op.item.id))selected.add(op.item.id);
+    render(true);
++   paint();
+    void pullSync();
+   }
+@@ -630,2 +745,26 @@
+  });
+ })();
++function bulkMarkItem(item){
++ return {...item,title:String(item.title||item.original||'Başlıksız').slice(0,499),
++  original:String(item.original||item.title||''),year:Number.isFinite(item.year)?item.year:0,
++  genres:Array.isArray(item.genres)?item.genres.filter(Number.isInteger):[],
++  poster:item.poster&&/^\/[a-zA-Z0-9._-]+$/.test(item.poster)?item.poster:null};
++}
++
++async function submitBulkMarkGroups(ops,userId,accepted,rejected){
++ async function send(group){
++  const response=await fetch('/api/marks-bulk',{method:'POST',headers:{'Content-Type':'application/json'},
++   body:JSON.stringify({ops:group,userId,onlyIfInactive:true})});
++  const result=await response.json();
++  if(response.status===400&&result.error==='invalid_item'){
++   if(group.length===1){rejected.push(group[0]);return;}
++   const middle=Math.ceil(group.length/2);
++   await send(group.slice(0,middle));
++   await send(group.slice(middle));
++   return;
++  }
++  if(!response.ok)throw Error('Toplu işlem doğrulanamadı.');
++  await accepted(group,result);
++ }
++ for(let start=0;start<ops.length;start+=25)await send(ops.slice(start,start+25));
++}
 --- a/perde-daily/src/worker.mjs
 +++ b/perde-daily/src/worker.mjs
 @@ -1,4 +1,5 @@
@@ -206,7 +279,7 @@
  const redirect=location=>new Response(null,{status:303,headers:{Location:location,'Cache-Control':'no-store'}});
  const ownerId='perde-owner';
 -const UI_BUILD='2026-12-02-metadata-audit-v5';
-+const UI_BUILD='2026-12-02-chronology-index-v12';
++const UI_BUILD='2026-12-02-bulk-retry-v13';
  async function backup(env,account) {
    if(['durable','d1','kv'].includes(env.PERDE_STORE)&&env.ARCHIVE_STORE)return archiveStub(env).fetch('https://archive.internal/backup?user='+encodeURIComponent(account.id));
 @@ -126,4 +127,11 @@
@@ -808,3 +881,24 @@
 +        self.assertEqual(source.pages,[1,2])
 +        self.assertEqual(later['through'],'1890-01-02')
 +        self.assertEqual([row['id'] for row in later['rows']],[1,2])
+--- a/perde-daily/tests/bulk-marks.test.mjs
++++ b/perde-daily/tests/bulk-marks.test.mjs
+@@ -8,4 +8,18 @@
+ const validators = vendor.slice(vendor.indexOf('function o12(e15)'), vendor.indexOf('async function s12()'));
+ const endpoint = vendor.slice(vendor.indexOf('async function c11(n27)'), vendor.indexOf('var i12, a12;'));
++
++test('an invalid title does not block the rest of a bulk operation',async()=>{
++  const app=await readFile(new URL('../public/app.js',import.meta.url),'utf8');
++  const start=app.indexOf('async function submitBulkMarkGroups(');
++  const fetch=async(_path,options)=>{
++    const {ops}=JSON.parse(options.body);
++    return ops.includes('bad')?Response.json({error:'invalid_item'},{status:400}):Response.json({changed:[]});
++  };
++  const run=vm.runInNewContext(app.slice(start)+'\nsubmitBulkMarkGroups',{fetch});
++  const accepted=[],rejected=[];
++  await run(['a','bad','b'],'owner',group=>accepted.push(...group),rejected);
++  assert.deepEqual(accepted,['a','b']);
++  assert.deepEqual(rejected,['bad']);
++});
+ 
+ test('bulk changes preserve existing records and undo rejects a newer change', async () => {
