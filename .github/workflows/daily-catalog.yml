@@ -42,6 +42,7 @@ jobs:
       - name: Prepare reviewed source and optional initial public-data checkpoint
         run: |
           python -m zipfile -e perde-source.zip work/source
+          git apply --ignore-space-change --directory=work/source .github/catalogue-update.patch
           mkdir -p work/source/perde-daily/status work/source/perde-daily/work
           if [ -f status/latest-public-snapshot.json ]; then cp status/latest-public-snapshot.json work/source/perde-daily/status/; fi
           if [ -f platform-bootstrap.jsonl.gz ]; then gzip -dc platform-bootstrap.jsonl.gz > work/source/perde-daily/work/platform-resume.jsonl; fi
