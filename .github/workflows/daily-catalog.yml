@@ -88,6 +88,12 @@ jobs:
           cp work/source/perde-daily/public/daily-status.json status/latest-public-snapshot.json
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
-          git add status/latest-public-snapshot.json
-          git diff --cached --quiet || git commit -m "Record deployed Perde public data snapshots"
-          git push
+          for attempt in 1 2 3; do
+            git add status/latest-public-snapshot.json
+            if git diff --cached --quiet; then exit 0; fi
+            git commit -m "Record deployed Perde public data snapshots"
+            if git push origin "HEAD:refs/heads/$GITHUB_REF_NAME"; then exit 0; fi
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            git fetch origin "refs/heads/$GITHUB_REF_NAME"
+            git reset --mixed FETCH_HEAD
+          done
