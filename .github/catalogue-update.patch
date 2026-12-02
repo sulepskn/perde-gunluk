@@ -195,24 +195,29 @@
  
 --- a/perde-daily/src/worker.mjs
 +++ b/perde-daily/src/worker.mjs
-@@ -1,4 +1,4 @@
+@@ -1,4 +1,5 @@
  import {platformRecords} from './platform-snapshot.mjs';
 -import {attachIMDb} from '../vendor/application.mjs';
 +import {attachIMDb,chronological} from '../vendor/application.mjs';
++import {indexedChronology} from './chronology-index.mjs';
  import {snapshotBrowse,snapshotDiscover} from './snapshot-browse.mjs';
  import {supplementalSearch} from './supplemental-search.mjs';
-@@ -17,5 +17,5 @@
+@@ -17,5 +18,5 @@
  const redirect=location=>new Response(null,{status:303,headers:{Location:location,'Cache-Control':'no-store'}});
  const ownerId='perde-owner';
 -const UI_BUILD='2026-12-02-metadata-audit-v5';
-+const UI_BUILD='2026-12-02-chronology-position-v11';
++const UI_BUILD='2026-12-02-chronology-index-v12';
  async function backup(env,account) {
    if(['durable','d1','kv'].includes(env.PERDE_STORE)&&env.ARCHIVE_STORE)return archiveStub(env).fetch('https://archive.internal/backup?user='+encodeURIComponent(account.id));
-@@ -126,4 +126,7 @@
+@@ -126,4 +127,11 @@
        else if(path==='/api/catalog'&&request.method==='GET'&&url.searchParams.get('path')==='discover/movie'&&/^runtime-(asc|desc)$/.test(url.searchParams.get('perde_sort')||''))response=await runtimeOrdered(request,env,ctx);
        else if(path==='/api/catalog'&&request.method==='GET'&&/^discover\/(movie|tv)$/.test(url.searchParams.get('path')||'')&&(url.searchParams.has('with_runtime.gte')||url.searchParams.has('with_runtime.lte')))response=await runtimeDiscover(request,env,ctx);
 +      else if(path==='/api/catalog'&&request.method==='GET'&&/^discover\/(movie|tv)$/.test(url.searchParams.get('path')||'')&&/^(primary_release_date|first_air_date)\.(asc|desc)$/.test(url.searchParams.get('sort_by')||'')){
-+        response=await chronological(trusted(request,account),{...env,DB:householdDatabase(env.DB,account.id)});
++        response=await indexedChronology(request,env,bound=>{
++          const upstream=new URL(request.url);
++          if(bound)upstream.searchParams.delete('perde_cursor');
++          return chronological(trusted(new Request(upstream,request),account),{...env,DB:householdDatabase(env.DB,account.id)},bound);
++        });
 +      }
        else if(path==='/api/platforms'&&request.method==='GET') response=await platforms(request,env,ctx);
        else if(path==='/api/catalog'&&request.method==='GET'&&/^(movie|tv)\/\d+$/.test(url.searchParams.get('path')||'')) {
@@ -307,7 +312,13 @@
  }
 --- a/perde-daily/scripts/daily_platforms.py
 +++ b/perde-daily/scripts/daily_platforms.py
-@@ -31,13 +31,19 @@
+@@ -6,4 +6,5 @@
+ from official_catalogue import entries, refresh_official
+ from availability_source import item_id,merge_availability,write_supplemental_search,normalized
++from chronology_index import extend_index
+ 
+ KINDS=('flatrate','free','ads','rent','buy')
+@@ -31,13 +32,19 @@
  
  def public_json(url,missing=False):
 -    try:
@@ -336,6 +347,40 @@
 +        time.sleep(2**attempt)
  
  def write_json(path,value):
+@@ -136,5 +143,5 @@
+     return issues
+ 
+-def audit_metadata(records, client, *, now=None):
++def audit_metadata(records, client, *, now=None, limit=METADATA_AUDIT_LIMIT):
+     now=time.time() if now is None else now
+     day=int(now//86400)
+@@ -142,5 +149,5 @@
+                     if row.get('metadata_audit_at',-86400)//86400==day]
+     used=len(attempts_today)
+-    stats=dict(candidates=0,attempts=0,corrected=0,unconfirmed=0,paused=False,daily_limit=METADATA_AUDIT_LIMIT)
++    stats=dict(candidates=0,attempts=0,corrected=0,unconfirmed=0,paused=False,daily_limit=limit)
+     candidates=[]
+     for item,row in records.items():
+@@ -157,5 +164,5 @@
+         stats['paused']=True
+         return stats
+-    for _,_,_,item,kind,number,flags in sorted(candidates)[:max(0,METADATA_AUDIT_LIMIT-used)]:
++    for _,_,_,item,kind,number,flags in sorted(candidates)[:max(0,limit-used)]:
+         row=records[item]
+         stats['attempts']+=1
+@@ -324,5 +331,11 @@
+     stats['direct_availability']=merge_availability(records,source,providers)
+     refresh_official(records)
+-    stats['metadata_audit']=audit_metadata(records,Client(key,rate=2))
++    slow_client=Client(key,rate=2)
++    metadata_used=sum(r.get('metadata_audit_at',-86400)//86400==int(time.time()//86400) for r in records.values())
++    chronology=extend_index(slow_client,public_json(base+'/platform-snapshots/film-chronology.json',missing=True),today,
++                            limit=max(0,min(12,METADATA_AUDIT_LIMIT-metadata_used)))
++    write_json(args.output/'film-chronology.json',chronology)
++    stats['chronology']={key:chronology.get(key) for key in ('through','attempts','paused')}
++    stats['metadata_audit']=audit_metadata(records,slow_client,limit=METADATA_AUDIT_LIMIT-chronology.get('attempts',0))
+     write_supplemental_search(args.catalogue,[{'item_id':item,'detail':r['detail']} for item,r in records.items() if r.get('detail') and (r['detail'].get('source_only') or int(item.split('-')[1])>=64_000_000)])
+     manifest=build(records,args.output,dt.datetime.now(dt.timezone.utc).date().isoformat(),previous,stats,new_ids,started,args.catalogue.parent/'imdb')
 --- /dev/null
 +++ b/perde-daily/tests/search-progress.test.mjs
 @@ -0,0 +1,61 @@
@@ -402,10 +447,19 @@
 +});
 --- a/perde-daily/vendor/application.mjs
 +++ b/perde-daily/vendor/application.mjs
-@@ -21893,11 +21893,12 @@
+@@ -21885,5 +21885,5 @@
+ var allowed = ["language", "include_adult", "sort_by", "vote_count.gte", "with_genres", "without_genres", "with_origin_country", "with_original_language", "primary_release_year", "first_air_date_year", "with_runtime.gte", "with_runtime.lte", "primary_release_date.gte", "primary_release_date.lte", "first_air_date.gte", "first_air_date.lte"];
+ var json2 = (d15, status = 200) => Response.json(d15, { status, headers: { "Cache-Control": "private,no-store" } });
+-async function chronological(request, env3) {
++async function chronological(request, env3, initialBound=null) {
+   const p14 = new URL(request.url).searchParams, type = (p14.get("path") || "").split("/")[1], sort = p14.get("sort_by") || "", descending = sort.endsWith(".desc");
+   if (!env3.TMDB_API_KEY) return json2({ error: "catalog_not_configured" }, 503);
+@@ -21892,12 +21892,13 @@
+   for (const [k10, v14] of p14) if (allowed.includes(k10)) params.set(k10, v14);
    const signature = params.toString() + "|" + p14.get("providers") + "|" + p14.get("watch_access") + "|" + p14.get("perde_hide_watched") + "|" + p14.get("country_mode");
-   let state = { version: 1, signature, page: 1, bound: null, total: null, done: false };
+-  let state = { version: 1, signature, page: 1, bound: null, total: null, done: false };
 -  if (p14.get("perde_cursor")) {
++  let state = { version: 1, signature, page: 1, bound: initialBound, total: null, done: false };
 +  const cursor=p14.get("perde_cursor"),saved=!cursor&&p14.get("perde_saved_cursor");
 +  if (cursor||saved) {
      try {
@@ -460,7 +514,7 @@
 +      const row=await env3.DB.prepare("SELECT MAX(updated_at) AS revision FROM marks WHERE user_id=?").bind(account).first();
 +      const revision=row?.revision||0;
 +      if(!saved||state.revision!==revision||state.day!==day||state.account!==account){
-+        state={version:1,signature,page:1,bound:null,total:null,done:false,revision,day,account};
++        state={version:1,signature,page:1,bound:initialBound,total:null,done:false,revision,day,account};
 +      }
 +    }
 +    for (let round=0; round<4 && !state.done && !collected.length; round++) {
@@ -625,3 +679,132 @@
 + await check(41,'owner',{...cursor,day:'2020-01-01'});
 + assert.deepEqual(pages,[12,1,1,1]);
 +});
+--- /dev/null
++++ b/perde-daily/scripts/chronology_index.py
+@@ -0,0 +1,46 @@
++"""Build a small, resumable prefix of the public TMDB film chronology."""
++from datetime import date, timedelta
++
++START = '1800-01-01'
++LIMIT = 12
++FIELDS = ('id','title','original_title','release_date','poster_path','genre_ids',
++          'adult','popularity','vote_average','vote_count','original_language','overview')
++
++def extend_index(client, previous, day, limit=LIMIT):
++    state = dict(previous or {'version':1,'start':START,'bound':START,'page':1,'rows':[]})
++    if state.get('day') != day:
++        state.update(day=day, attempts=0, paused=False)
++    if state.get('paused') or state.get('finished'):
++        return state
++    rows = {row['id']:row for row in state['rows']}
++    while state['attempts'] < limit and len(rows) < 25000:
++        bound, page = state['bound'], state['page']
++        # Narrow the source window enough to stay below TMDB's page limit.
++        year = int(bound[:4])
++        end = f'{1899 if year < 1900 else year}-12-31'
++        state['attempts'] += 1
++        try:
++            data = client.get('discover/movie',{'include_adult':'false','sort_by':'primary_release_date.asc',
++                'primary_release_date.gte':bound,'primary_release_date.lte':end,'page':page},attempts=1)
++            raw = data['results']
++            dates = [item.get('release_date','') for item in raw]
++            if not isinstance(raw,list) or dates != sorted(dates) or any(
++                not bound <= value <= end or date.fromisoformat(value).isoformat()!=value for value in dates):
++                raise ValueError('Invalid chronology response')
++            if dates and state.get('through') and dates[0] < state['through']:
++                raise ValueError('Source chronology changed between pages')
++            total_pages=int(data['total_pages'])
++            if page==500 and total_pages>=500:
++                raise ValueError('Date range exceeded source page limit')
++            for item in raw:
++                rows[item['id']]={key:item[key] for key in FIELDS if key in item}
++            if page >= total_pages or not raw:
++                state.update(bound=(date.fromisoformat(end)+timedelta(days=1)).isoformat(),
++                    page=1,through=end)
++            else:
++                state.update(page=page+1,through=dates[-1])
++        except (RuntimeError, ValueError, KeyError, TypeError):
++            state['paused']=True
++            break
++    state['rows'] = sorted(rows.values(),key=lambda row:(row['release_date'],row['id']))
++    return state
+--- /dev/null
++++ b/perde-daily/src/chronology-index.mjs
+@@ -0,0 +1,55 @@
++import {ARCHIVE} from './database.mjs';
++
++const memo=new WeakMap();
++const unsupported=['with_genres','without_genres','with_origin_country','with_original_language',
++ 'vote_count.gte','with_runtime.gte','with_runtime.lte','providers','with_watch_providers'];
++
++export async function indexedChronology(request,env,continueScan){
++ const params=new URL(request.url).searchParams;
++ if(params.get('path')!=='discover/movie'||params.get('sort_by')!=='primary_release_date.asc'||
++    params.get('include_adult')==='true'||unsupported.some(key=>params.get(key))||
++    params.get('language')&&params.get('language')!=='tr-TR')return continueScan();
++ const raw=params.get('perde_cursor');
++ let cursor=null,index;
++ try{
++  if(raw){cursor=JSON.parse(raw);if(cursor.type!=='indexed-chronology')return continueScan();}
++  if(!raw&&params.get('perde_saved_cursor'))return continueScan();
++  let entry=memo.get(env.ASSETS);
++  if(!entry){
++   const response=await env.ASSETS.fetch(new Request('https://assets.invalid/platform-snapshots/film-chronology.json'));
++   if(!response.ok)return continueScan();
++   entry=await response.json();
++   if(entry.version!==1||!entry.through||!Array.isArray(entry.rows))return continueScan();
++   memo.set(env.ASSETS,entry);
++  }
++  index=entry;
++ }catch{return continueScan();}
++ const signature=[params.get('primary_release_date.gte'),params.get('primary_release_date.lte'),
++  params.get('primary_release_year'),params.get('perde_hide_watched')].join('|');
++ const offset=cursor?.signature===signature&&Number.isSafeInteger(cursor.offset)&&cursor.offset>=0?cursor.offset:0;
++ const year=params.get('primary_release_year');
++ let min=params.get('primary_release_date.gte')||index.start,max=params.get('primary_release_date.lte')||'9999-12-31';
++ if(year){if(min<year+'-01-01')min=year+'-01-01';if(max>year+'-12-31')max=year+'-12-31';}
++ if(min<index.start||min>=index.through)return continueScan();
++ const rows=index.rows.filter(row=>row.release_date>=min&&row.release_date<=max&&row.release_date<index.through&&(!year||row.release_date.startsWith(year+'-')));
++ const visible=[];
++ let next=offset;
++ // A single indexed match lookup avoids a cloud database request per title.
++ if(offset<rows.length){
++  const ids=rows.slice(offset).map(row=>'movie-'+row.id);
++  const {results}=await env.DB.prepare("SELECT item_id FROM marks WHERE user_id=? AND active=1 AND (kind='hidden' OR(kind='watched' AND ?=1)) AND item_id IN(SELECT value FROM json_each(?))")
++   .bind(ARCHIVE,params.get('perde_hide_watched')==='1'?1:0,JSON.stringify(ids)).all();
++  const hidden=new Set(results.map(row=>row.item_id));
++  while(next<rows.length&&visible.length<20){
++   const row=rows[next++];
++   if(!hidden.has('movie-'+row.id))visible.push({...row,media_type:'movie'});
++  }
++ }
++ const complete=max<index.through;
++ if(!visible.length&&!complete)return continueScan(index.through);
++ const more=next<rows.length||!complete;
++ const page=Number(params.get('page'))||1;
++ return Response.json({results:visible,page,total_results:complete?rows.length:null,total_pages:more?500:page,
++  count_pending:!complete,perde_has_more:more,perde_cursor:more?JSON.stringify({type:'indexed-chronology',offset:next,signature}):null},
++  {headers:{'Cache-Control':'private,no-store'}});
++}
+--- /dev/null
++++ b/perde-daily/tests/test_daily_chronology_index.py
+@@ -0,0 +1,19 @@
++import pathlib,sys,unittest
++sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'scripts'))
++from chronology_index import extend_index
++
++class ChronologyIndexTests(unittest.TestCase):
++    def test_resumes_next_day_and_does_not_repeat_a_same_day_batch(self):
++        class Source:
++            def __init__(self):self.pages=[]
++            def get(self,path,params,*,attempts):
++                page=params['page']
++                self.pages.append(page)
++                return {'total_pages':3,'results':[{'id':page,'release_date':f'1890-01-0{page}'}]}
++        source=Source()
++        first=extend_index(source,None,'2026-12-02',limit=1)
++        same=extend_index(source,first,'2026-12-02',limit=1)
++        later=extend_index(source,same,'2026-12-03',limit=1)
++        self.assertEqual(source.pages,[1,2])
++        self.assertEqual(later['through'],'1890-01-02')
++        self.assertEqual([row['id'] for row in later['rows']],[1,2])
