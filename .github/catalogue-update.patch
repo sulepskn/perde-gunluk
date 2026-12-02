@@ -1,6 +1,50 @@
 --- a/perde-daily/public/app.js
 +++ b/perde-daily/public/app.js
-@@ -309,12 +309,50 @@
+@@ -158,27 +158,35 @@
+  if(append&&(catalogBusy||!hasMore||catalogError||!token||tab!=='all'))return;
+  const n=++request,f=currentFilters();
+- if(!append){catalogBusy=false;catalogError=false;hasMore=false;$('#retryCatalog').hidden=true;mergeBuffers={movie:[],tv:[]};sourceTotals={movie:0,tv:0};nextPages={movie:1,tv:1};pageMore={movie:true,tv:true};catalogTotals=0;if(token&&tab==='all')items=[];render()}
+- if(!token||tab!=='all'){$('#filterstatus').textContent='';$('#summary').textContent=tab==='all'?'Örnek katalog':'Kişisel listen';return}
+- const active=selectedTypes().filter(t=>!f.genre||filtersApi.idsFor(f.genre,t).length);
+- if(!active.length){items=[];hasMore=false;confirmedEmpty=true;discoveryEligibleMarks=new Set();render();$('#filterstatus').textContent='Bu yapım türünde seçili kategori bulunmuyor.';return}
++ if(!append){catalogBusy=Boolean(token&&tab==='all');catalogError=false;hasMore=false;$('#retryCatalog').hidden=true;mergeBuffers={movie:[],tv:[]};sourceTotals={movie:0,tv:0};nextPages={movie:1,tv:1};pageMore={movie:true,tv:true};catalogTotals=0;if(token&&tab==='all')items=[];render()}
++ if(!token||tab!=='all'){catalogBusy=false;$('#filterstatus').textContent='';$('#summary').textContent=tab==='all'?'Örnek katalog':'Kişisel listen';return}
++ const active=selectedTypes().filter(t=>!f.genre||f.genre==='unknown'||filtersApi.idsFor(f.genre,t).length);
++ if(!active.length){catalogBusy=false;items=[];hasMore=false;confirmedEmpty=true;discoveryEligibleMarks=new Set();render();$('#filterstatus').textContent='Bu yapım türünde seçili kategori bulunmuyor.';return}
+  const types=window.PerdeOrder.needed(mergeBuffers,pageMore,active);
+  catalogAbort=new AbortController();const signal=catalogAbort.signal;
+  catalogBusy=true;$('#filterstatus').textContent='Seçimlerine göre sonuçlar getiriliyor…';$('#grid').setAttribute('aria-busy','true');$('#load').hidden=false;$('#load').textContent='Yeni yapımlar yükleniyor…';
+  try{
+-  const arrays=await Promise.all(types.map(async type=>{const d=await api('discover/'+type,filtersApi.params(type,{...f,...window.PerdeFeatures?.duration()},nextPages[type]),signal);return{type,page:d.page,more:d.page<Math.min(d.total_pages,500),total:d.total_results,countPending:Boolean(d.count_pending),capped:Number(d.total_pages)>500,rows:d.results.map(x=>normalize(x,type))}}));
++  const settled=await Promise.allSettled(types.map(async type=>{const d=await api('discover/'+type,filtersApi.params(type,{...f,...window.PerdeFeatures?.duration()},nextPages[type]),signal);return{type,page:d.page,more:d.page<Math.min(d.total_pages,500),total:d.total_results,countPending:Boolean(d.count_pending),capped:Number(d.total_pages)>500,rows:d.results.map(x=>normalize(x,type))}}));
+   if(n!==request)return;
++  const arrays=settled.filter(entry=>entry.status==='fulfilled').map(entry=>entry.value);
++  const failed=settled.some(entry=>entry.status==='rejected');
++  if(failed&&!arrays.length)throw settled.find(entry=>entry.status==='rejected').reason;
+   for(const a of arrays){fastCapped=fastCapped||a.capped;nextPages[a.type]=a.page+1;pageMore[a.type]=a.more;if(a.page===1)sourceTotals[a.type]=a.total;mergeBuffers[a.type].push(...a.rows);mergeBuffers[a.type].sort((a,b)=>window.PerdeOrder.compare(a,b,f.sort))}
+   catalogTotals=active.reduce((sum,t)=>sum+Number(sourceTotals[t]||0),0);
+-  if(catalogTotals===0&&!arrays.some(a=>a.countPending)){confirmedEmpty=true;discoveryEligibleMarks=new Set();hasMore=false;}else if(discoveryCountsGeneration!==detailGeneration){discoveryCountsGeneration=detailGeneration;countAbort=new AbortController();const countController=countAbort,countGeneration=detailGeneration;finishDiscoveryCounts(f,countController.signal,countGeneration).catch(()=>{if(countGeneration===detailGeneration&&!countController.signal.aborted){discoveryCountsError=true;$('#retryCatalog').hidden=false;render(true)}})}
++  if(catalogTotals===0&&!arrays.some(a=>a.countPending)&&active.every(t=>!pageMore[t])){confirmedEmpty=true;discoveryEligibleMarks=new Set();hasMore=false;}
+   const rows=window.PerdeOrder.drain(mergeBuffers,pageMore,active,(a,b)=>window.PerdeOrder.compare(a,b,f.sort));
+   hasMore=active.some(t=>pageMore[t]||mergeBuffers[t].length);
+   items=append?[...new Map([...items,...rows].map(x=>[x.id,x])).values()]:rows;
++  if(items.length&&!confirmedEmpty&&discoveryCountsGeneration!==detailGeneration){discoveryCountsGeneration=detailGeneration;countAbort=new AbortController();const countController=countAbort,countGeneration=detailGeneration;finishDiscoveryCounts(f,countController.signal,countGeneration).catch(()=>{if(countGeneration===detailGeneration&&!countController.signal.aborted){discoveryCountsError=true;render(true)}})}
+   render(append);if(items.some(x=>x.needsDetail))hydrateVisibleTitles(detailGeneration);$('#summary').textContent='TMDB kataloğu';
+-  $('#filterstatus').textContent='Filtre uygulandı · '+(f.genre?filtersApi.definition(f.genre).name+' · ':'')+(Number(f.minVotes)>0?'En az '+f.minVotes+' oy':'Oy sınırı yok')+(['old','new'].includes(f.sort)?' · Tarihi bilinen yapımlar sıralanır. Tarihi eksik olanlar genel arşivde kalır.':'')+' · İzlediklerin ve gizlediklerin gösterimden çıkarılır.';
++  if(failed){
++   catalogError=true;
++   $('#retryCatalog').hidden=false;
++   $('#filterstatus').textContent=items.length?'Gelen sonuçlar gösteriliyor. Kataloğun bir bölümü alınamadı.':'Kataloğun bir bölümü alınamadı. Yeniden deneyebilirsin.';
++  }else $('#filterstatus').textContent=items.length?'Filtreler uygulandı.':hasMore?'Sonraki sayfalar kontrol ediliyor…':'Seçili filtreler tamamlandı.';
+  }catch(e){if(n===request&&e.name!=='AbortError'){$('#summary').textContent='Bağlantı sorunu';$('#filterstatus').textContent=e.message;catalogError=true;$('#retryCatalog').hidden=false;render()}}
+  finally{if(n===request){catalogBusy=false;if(!hasMore&&!catalogError&&!fastCapped){countAbort?.abort();countCheckPending=false;}if(!items.length||!hasMore)render(append);$('#grid').setAttribute('aria-busy','false');$('#load').hidden=!(token&&tab==='all'&&hasMore&&!catalogError);$('#load').textContent=hasMore?'Aşağı kaydırdıkça yeni yapımlar otomatik gelir.':'Bu seçimdeki sonuçların sonuna geldin.';scrollPager?.poke()}}
+ }
+ $('#grid').onclick=e=>{const w=e.target.closest('[data-watch]'),d=e.target.closest('[data-detail]'),h=e.target.closest('[data-conceal]'),wish=e.target.closest('[data-wish]');let id=w?.dataset.watch||d?.dataset.detail||h?.dataset.conceal||wish?.dataset.wish,x=items.find(x=>x.id===id)||watched[id]||hiddenItems[id]||wishlist[id];if(!x)return;if((w||h||wish)&&window.PerdeBatchSelection?.busy())return;if((w||h||wish)&&!syncReady){$('#config').showModal();return}if(wish){if(wishlist[id])delete wishlist[id];else wishlist[id]=x;saveOne(id,['wishlist']);render();return}if(h){if(hiddenItems[id])delete hiddenItems[id];else hiddenItems[id]=x;saveOne(id,['hidden']);render();return}if(w){if(watched[id])delete watched[id];else{watched[id]=x;delete wishlist[id]}saveOne(id,['watched','wishlist']);render()}else{showTitleDetails(x)}};
+-for(const id of ['genre','country','year','sort','minVotes','originalLanguage','countryMode'])$('#'+id).onchange=()=>{if($('#sort').value==='imdb')$('#catalogSource').value='full';if(usingFull()&&!['popular','title','imdb'].includes($('#sort').value))$('#catalogSource').value='discover';refresh()};$('#deepScan').onchange=()=>refresh();$('#hide').onchange=()=>(usingFull()||platforms.active())&&tab==='all'&&!$('#search').value.trim()?refresh():render();$('#searchSaved').onchange=()=>render();$('#searchHiddenV2').onchange=()=>refresh();let timer;$('#search').oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>refresh(),400)};document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{if(tab===b.dataset.tab)return;tab=b.dataset.tab;document.querySelectorAll('[data-tab]').forEach(el=>{el.classList.toggle('active',el.dataset.tab===tab);el.setAttribute('aria-pressed',String(el.dataset.tab===tab))});refresh()});$('#reset').onclick=()=>{platforms.clear(false);for(const id of ['type','genre','country','year','yearFrom','yearTo','search','originalLanguage'])$('#'+id).value='';$('#yearTo').setCustomValidity('');$('#minVotes').value='0';$('#countryMode').value='exclusive';$('#searchMode').value='title';for(const id of ['adult','hide','searchSaved','searchHiddenV2']){const input=$('#'+id);input.checked=input.defaultChecked}selectedPerson=null;personQuery='';updateGenreOptions();refresh()};$('#settings').onclick=()=>$('#config').showModal();$('#connect').onclick=()=>{token='server';$('#config').close();tab='all';refresh()};$('#retryCatalog').onclick=async()=>{const button=$('#retryCatalog');if(button.disabled||catalogBusy)return;button.disabled=true;catalogError=false;button.hidden=true;try{if(!syncReady)await initSync();if(syncReady||usingFull())await refresh(items.length>0)}finally{button.disabled=false}};
++for(const id of ['genre','country','year','sort','minVotes','originalLanguage','countryMode'])$('#'+id).onchange=()=>{if($('#sort').value==='imdb')$('#catalogSource').value='full';if(usingFull()&&!['popular','title','imdb'].includes($('#sort').value))$('#catalogSource').value='discover';refresh()};$('#deepScan').onchange=()=>refresh();$('#hide').onchange=()=>(usingFull()||platforms.active())&&tab==='all'&&!$('#search').value.trim()?refresh():render();$('#searchSaved').onchange=()=>render();$('#searchHiddenV2').onchange=()=>refresh();let timer;$('#search').oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>refresh(),400)};document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{if(tab===b.dataset.tab)return;tab=b.dataset.tab;document.querySelectorAll('[data-tab]').forEach(el=>{el.classList.toggle('active',el.dataset.tab===tab);el.setAttribute('aria-pressed',String(el.dataset.tab===tab))});refresh()});$('#reset').onclick=()=>{platforms.clear(false);for(const id of ['type','genre','country','year','yearFrom','yearTo','search','originalLanguage'])$('#'+id).value='';$('#yearTo').setCustomValidity('');$('#minVotes').value='0';$('#countryMode').value='exclusive';$('#searchMode').value='title';for(const id of ['adult','hide','searchSaved','searchHiddenV2']){const input=$('#'+id);input.checked=input.defaultChecked}selectedPerson=null;personQuery='';updateGenreOptions();refresh()};$('#settings').onclick=()=>$('#config').showModal();$('#connect').onclick=()=>{token='server';$('#config').close();tab='all';refresh()};$('#retryCatalog').onclick=async()=>{const button=$('#retryCatalog');if(button.disabled||catalogBusy)return;button.disabled=true;catalogError=false;button.hidden=true;try{if(!syncReady)await initSync();if(syncReady||usingFull())await refresh(items.length>0||hasMore)}finally{button.disabled=false}};
+ $('#export').onclick=async()=>{try{if(!syncReady)throw Error('Hesap bağlantısı gerekli.');await flushSync();if(pendingOps.length)throw Error('Kaydedilmemiş işlemler var. Eşitleme tamamlanınca tekrar dene.');const r=await fetch('/api/backup',{cache:'no-store'});if(!r.ok)throw Error('Tam yedek alınamadı.');const d=await r.json();d.watched=watched;d.hidden=hiddenItems;d.wishlist=wishlist;d.preferences={};for(const k of ['perde-preferences','perde-platform-preferences']){const v=localStorage.getItem(k);if(v)d.preferences[k]=JSON.parse(v)}const u=URL.createObjectURL(new Blob([JSON.stringify(d,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=u;a.download='perde-tam-yedek.json';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);$('#backupstatus').textContent='Listeler, kişisel puanlar ve tercihler yedeklendi.'}catch(e){$('#backupstatus').textContent=e.message}};$('#import').onclick=()=>$('#file').click();$('#file').onchange=async e=>{try{if(!syncReady)throw Error();const f=e.target.files[0];if(!f)return;if(f.size>50000000)throw Error();const d=JSON.parse(await f.text());if(![1,2,3,4].includes(d.version)||!d.watched||Array.isArray(d.watched)||typeof d.watched!=='object')throw Error();if(d.hidden&&(typeof d.hidden!=='object'||Array.isArray(d.hidden)))throw Error();for(const [k,x]of Object.entries({...d.watched,...(d.hidden||{}),...(d.wishlist||{})})){if(!x||x.id!==k||! /^(demo-\d+|movie-\d+|tv-\d+)$/.test(k)||typeof x.title!=='string'||!Array.isArray(x.genres)||!['movie','tv'].includes(x.type)||typeof x.year!=='number'||(x.rating!=null&&typeof x.rating!=='number')||(x.poster!=null&&!/^\/[a-zA-Z0-9._-]+$/.test(x.poster)))throw Error();x.color='#496355'}if(d.wishlist&&(typeof d.wishlist!=='object'||Array.isArray(d.wishlist)))throw Error();if(d.version===4){if(!Array.isArray(d.personalRatings)||d.personalRatings.some(r=>!Number.isInteger(r.rating)||r.rating<1||r.rating>10||!r.item||!/^(movie|tv)-\d+$/.test(r.item.id)||typeof r.item.title!=='string'||!Array.isArray(r.item.genres)))throw Error();for(const r of d.personalRatings){if(!syncReady)throw Error();const response=await fetch('/api/personal-ratings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({userId:syncUser.id,...r})});if(!response.ok)throw Error('Puan aktarımı tamamlanamadı; yedeği tekrar yükleyebilirsin.')}for(const k of ['perde-preferences','perde-platform-preferences'])if(d.preferences?.[k]&&typeof d.preferences[k]==='object')localStorage.setItem(k,JSON.stringify(d.preferences[k]));}wishlist={...wishlist,...(d.wishlist||{})};watched={...watched,...d.watched};hiddenItems={...hiddenItems,...(d.hidden||{})};save();render();$('#backupstatus').textContent='Yedek başarıyla birleştirildi. Puan ve tercihleri görmek için sayfayı yenile.'}catch{$('#backupstatus').textContent='Yedek okunamadı. Geçerli bir Perde JSON yedeği seç.'}e.target.value=''};legacy={watched:{...watched},hidden:{...hiddenItems}};watched={};hiddenItems={};render();queueMicrotask(async()=>{updateGenreOptions();void countries();void refresh();await initSync()});
+ 
+@@ -309,12 +317,50 @@
   if(append&&(catalogBusy||!hasMore||catalogError))return;
   if(!append)searchAbort?.abort();searchAbort=new AbortController();const signal=searchAbort.signal,n=++request,f=currentFilters();
 - if(!append){showActorSuggestions(f.query,n,signal);searchPageState={pages:{movie:1,tv:1},more:{movie:true,tv:true},totals:{movie:0,tv:0}};items=[];catalogTotals=0;hasMore=false;catalogError=false;render();$('#grid').innerHTML='<div class="empty">İlk arama sonuçları getiriliyor…</div>'}
@@ -65,7 +109,7 @@
  const redirect=location=>new Response(null,{status:303,headers:{Location:location,'Cache-Control':'no-store'}});
  const ownerId='perde-owner';
 -const UI_BUILD='2026-12-02-archive-tools-v4';
-+const UI_BUILD='2026-12-02-hidden-search-v7';
++const UI_BUILD='2026-12-02-chronology-v8';
  async function backup(env,account) {
    if(['durable','d1','kv'].includes(env.PERDE_STORE)&&env.ARCHIVE_STORE)return archiveStub(env).fetch('https://archive.internal/backup?user='+encodeURIComponent(account.id));
 --- a/perde-daily/src/platforms.mjs
@@ -437,4 +481,147 @@
 +  assert.equal(ctx.items[0].id,'movie-17');
 +  assert.equal(ctx.catalogError,true);
 +  assert.equal(nodes.get('#retryCatalog').hidden,false);
++});
+--- a/perde-daily/vendor/application.mjs
++++ b/perde-daily/vendor/application.mjs
+@@ -21906,37 +21906,52 @@
+   let scanned = 0;
+   try {
+-    for (let round = 0; round < 3 && !state.done && !collected.length; round++) {
+-      const u15 = new URL("https://api.themoviedb.org/3/discover/" + type);
+-      u15.search = new URLSearchParams(params).toString();
+-      u15.searchParams.set("api_key", env3.TMDB_API_KEY);
+-      u15.searchParams.set("page", String(state.page));
+-      const rangeStart = params.get(date + ".gte") || "1800-01-01", rangeEnd = params.get(date + ".lte") || "9999-12-31";
+-      u15.searchParams.set(date + ".gte", descending ? rangeStart : state.bound || rangeStart);
+-      u15.searchParams.set(date + ".lte", descending ? state.bound || rangeEnd : rangeEnd);
+-      if (type === "tv") u15.searchParams.set("include_null_first_air_dates", "false");
+-      applyWatchDiscovery(u15.searchParams, p14);
+-      const r21 = await tmdbFetch(u15);
+-      if (!r21.ok) return json2({ error: "catalog_unavailable" }, 502);
+-      const d15 = await r21.json();
+-      if (!Array.isArray(d15.results) || !Number.isFinite(d15.total_results) || !Number.isFinite(d15.total_pages)) throw Error("invalid_upstream");
+-      if (state.total === null) state.total = d15.total_results;
+-      const raw = d15.results;
+-      scanned += raw.length;
+-      if (d15.page >= d15.total_pages || !raw.length) state.done = true;
+-      else {
+-        const boundary = raw.at(-1)?.[dateField];
+-        if (!/^\d{4}-\d{2}-\d{2}$/.test(boundary || "")) throw Error("missing_date");
+-        if (boundary !== state.bound) {
+-          state.bound = boundary;
+-          state.page = 1;
+-        } else {
+-          state.page++;
+-          if (state.page > 500) return json2({ error: "date_bucket_limit", message: "Ayn\u0131 g\xFCn i\xE7in kaynak sayfa s\u0131n\u0131r\u0131na ula\u015F\u0131ld\u0131." }, 503);
+-        }
+-      }
+-      const ids = raw.map((x12) => type + "-" + x12.id);
+-      const marked = await env3.DB.prepare("SELECT item_id FROM marks WHERE user_id=? AND active=1 AND (kind='hidden' OR(kind='watched' AND ?=1)) AND item_id IN (SELECT value FROM json_each(?))").bind(request.headers.get("oai-authenticated-user-id"), p14.get("perde_hide_watched") === "1" ? 1 : 0, JSON.stringify(ids)).all();
+-      const excluded = new Set(marked.results.map((x12) => x12.item_id));
+-      collected.push(...raw.filter((x12) => !excluded.has(type + "-" + x12.id)));
++    for (let round=0; round<4 && !state.done && !collected.length; round++) {
++      const first=state.page;
++      const width=round===0 ? 1 : Math.min(4,501-first);
++      const rangeStart=params.get(date+".gte") || "1800-01-01";
++      const rangeEnd=params.get(date+".lte") || "9999-12-31";
++      const batch=await Promise.allSettled(Array.from({length:width},async (_,offset)=>{
++        const target=new URL("https://api.themoviedb.org/3/discover/"+type);
++        target.search=params.toString();
++        target.searchParams.set("api_key",env3.TMDB_API_KEY);
++        target.searchParams.set("page",String(first+offset));
++        target.searchParams.set(date+".gte",descending ? rangeStart : state.bound || rangeStart);
++        target.searchParams.set(date+".lte",descending ? state.bound || rangeEnd : rangeEnd);
++        if(type==="tv")target.searchParams.set("include_null_first_air_dates","false");
++        applyWatchDiscovery(target.searchParams,p14);
++        const response=await tmdbFetch(target);
++        if(!response.ok)throw Error("catalog_unavailable");
++        const data=await response.json();
++        if(!Array.isArray(data.results)||!Number.isFinite(data.total_results)||!Number.isFinite(data.total_pages))throw Error("invalid_upstream");
++        return data;
++      }));
++      const rows=[];
++      let interrupted=false;
++      for (const result of batch) {
++        if(result.status!=="fulfilled"){interrupted=true;break;}
++        const data=result.value,page=state.page,raw=data.results;
++        if(state.total===null)state.total=data.total_results;
++        scanned+=raw.length;
++        rows.push(...raw.filter(row=>/^\d{4}-\d{2}-\d{2}$/.test(row[dateField]||"")));
++        if(page===500&&raw.length&&(data.total_pages>500||data.total_results>10000)){
++          const boundary=[...raw].reverse().find(row=>/^\d{4}-\d{2}-\d{2}$/.test(row[dateField]||""))?.[dateField];
++          if(!boundary||boundary===state.bound)return json2({error:"date_bucket_limit",message:"Kaynak aynı tarih için sayfa sınırına ulaştı."},503);
++          state.bound=boundary;
++          state.page=1;
++          break;
++        }
++        if(!raw.length||page>=data.total_pages){state.done=true;break;}
++        state.page++;
++      }
++      if(rows.length){
++        const ids=rows.map(row=>type+"-"+row.id);
++        const marked=await env3.DB.prepare("SELECT item_id FROM marks WHERE user_id=? AND active=1 AND (kind='hidden' OR(kind='watched' AND ?=1)) AND item_id IN (SELECT value FROM json_each(?))").bind(request.headers.get("oai-authenticated-user-id"),p14.get("perde_hide_watched")==="1"?1:0,JSON.stringify(ids)).all();
++        const excluded=new Set(marked.results.map(row=>row.item_id));
++        collected.push(...rows.filter(row=>!excluded.has(type+"-"+row.id)));
++      }
++      if(interrupted){
++        if(!scanned)return json2({error:"catalog_unavailable"},502);
++        break;
++      }
+     }
+     let rows = await cachedTitles(collected, type, env3.DB);
+--- a/perde-daily/tests/empty-page-continuation.test.mjs
++++ b/perde-daily/tests/empty-page-continuation.test.mjs
+@@ -7,6 +7,6 @@
+ 
+ test('shipped discovery follows its source cursor after an empty filtered page', async () => {
+-  const start = app.indexOf('const arrays=await Promise.all(types.map');
+-  const end = app.indexOf('\n  if(n!==request)', start);
++  const start = app.indexOf('const settled=await Promise.allSettled(types.map');
++  const end = app.indexOf('\n  for(const a of arrays)', start);
+   assert.ok(start >= 0 && end > start);
+   const responses = [
+@@ -15,5 +15,5 @@
+   ];
+   const received = [];
+-  const context = vm.createContext({types: ['tv'], f: {}, nextPages: {tv: 1}, perdeSourceCursors: {tv: null},
++  const context = vm.createContext({types: ['tv'], f: {}, n:1, request:1, nextPages: {tv: 1}, perdeSourceCursors: {tv: null},
+     window: {PerdeFeatures: {duration: () => ({})}}, signal: undefined,
+     $: () => ({checked: false}), filtersApi: {params: () => ({})}, normalize: row => row,
+--- /dev/null
++++ b/perde-daily/tests/chronology-batches.test.mjs
+@@ -0,0 +1,34 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import vm from 'node:vm';
++
++test('chronological browsing skips hidden pages without advancing past a failed page',async()=>{
++ const source=fs.readFileSync(new URL('../vendor/application.mjs',import.meta.url),'utf8');
++ const code=source.slice(source.indexOf('async function chronological('),source.indexOf('// perde-cloudflare/src/static-index.mjs'));
++ const visited=[];
++ const context=vm.createContext({URL,URLSearchParams,
++  allowed:['sort_by','primary_release_date.gte','primary_release_date.lte'],
++  json2:(body,status=200)=>Response.json(body,{status}),
++  applyWatchDiscovery(){},
++  async tmdbFetch(url){
++   const page=Number(url.searchParams.get('page'));
++   visited.push(page);
++   assert.equal(url.searchParams.get('primary_release_date.gte'),'1800-01-01');
++   if(page===4)return Response.json(null,{status:503});
++   return Response.json({page,total_results:30,total_pages:30,results:[{id:page,release_date:'1896-01-01'}]});
++  },
++  cachedTitles:async rows=>rows
++ });
++ const run=vm.runInContext(code+'\nchronological',context);
++ const response=await run(new Request('https://test.invalid/api/catalog?path=discover/movie&sort_by=primary_release_date.asc'),{
++  TMDB_API_KEY:'stub',
++  DB:{prepare:()=>({bind:(_account,_hide,ids)=>({all:()=>({results:JSON.parse(ids).map(item_id=>({item_id}))})})})}
++ });
++ const data=await response.json();
++ assert.equal(response.status,200);
++ assert.deepEqual(data.results,[]);
++ assert.deepEqual(visited,[1,2,3,4,5]);
++ assert.equal(JSON.parse(data.perde_cursor).page,4);
++ assert.equal(data.perde_has_more,true);
 +});
