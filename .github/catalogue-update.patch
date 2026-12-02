@@ -149,13 +149,27 @@
  
 --- a/perde-daily/src/worker.mjs
 +++ b/perde-daily/src/worker.mjs
+@@ -1,4 +1,4 @@
+ import {platformRecords} from './platform-snapshot.mjs';
+-import {attachIMDb} from '../vendor/application.mjs';
++import {attachIMDb,chronological} from '../vendor/application.mjs';
+ import {snapshotBrowse,snapshotDiscover} from './snapshot-browse.mjs';
+ import {supplementalSearch} from './supplemental-search.mjs';
 @@ -17,5 +17,5 @@
  const redirect=location=>new Response(null,{status:303,headers:{Location:location,'Cache-Control':'no-store'}});
  const ownerId='perde-owner';
 -const UI_BUILD='2026-12-02-metadata-audit-v5';
-+const UI_BUILD='2026-12-02-filter-count-v9';
++const UI_BUILD='2026-12-02-filter-count-v10';
  async function backup(env,account) {
    if(['durable','d1','kv'].includes(env.PERDE_STORE)&&env.ARCHIVE_STORE)return archiveStub(env).fetch('https://archive.internal/backup?user='+encodeURIComponent(account.id));
+@@ -126,4 +126,7 @@
+       else if(path==='/api/catalog'&&request.method==='GET'&&url.searchParams.get('path')==='discover/movie'&&/^runtime-(asc|desc)$/.test(url.searchParams.get('perde_sort')||''))response=await runtimeOrdered(request,env,ctx);
+       else if(path==='/api/catalog'&&request.method==='GET'&&/^discover\/(movie|tv)$/.test(url.searchParams.get('path')||'')&&(url.searchParams.has('with_runtime.gte')||url.searchParams.has('with_runtime.lte')))response=await runtimeDiscover(request,env,ctx);
++      else if(path==='/api/catalog'&&request.method==='GET'&&/^discover\/(movie|tv)$/.test(url.searchParams.get('path')||'')&&/^(primary_release_date|first_air_date)\.(asc|desc)$/.test(url.searchParams.get('sort_by')||'')){
++        response=await chronological(trusted(request,account),{...env,DB:householdDatabase(env.DB,account.id)});
++      }
+       else if(path==='/api/platforms'&&request.method==='GET') response=await platforms(request,env,ctx);
+       else if(path==='/api/catalog'&&request.method==='GET'&&/^(movie|tv)\/\d+$/.test(url.searchParams.get('path')||'')) {
 --- a/perde-daily/src/snapshot-search.mjs
 +++ b/perde-daily/src/snapshot-search.mjs
 @@ -2,4 +2,13 @@
@@ -428,6 +442,18 @@
 +      }
      }
      let rows = await cachedTitles(collected, type, env3.DB);
+@@ -22218,5 +22233,5 @@
+  if(!$('#search').value.trim()&&$('#sort').value!=='recommended'){
+   if(usingFull()){$('#count').textContent=libraryStats?'Bu filtrede toplam: '+number(libraryCountBreakdown().total)+' \xB7 '+remainingLabel+number(libraryCountBreakdown().remaining):'Kalan say\u0131 do\u011Frulan\u0131yor\u2026';}
+-  else {const remaining=perdeExactRemaining()??remainingDiscoveryCount();$('#count').textContent='Bu filtrede toplam: '+(requiresSource&&!perdeExactFiltered&&perdePendingSourceTotal===null?'do\u011Frulan\u0131yor':number(perdeExactFiltered?.total??perdePendingSourceTotal??catalogTotals))+' \xB7 '+(remaining===null?(discoveryCountsError?'Kalan say\u0131 do\u011Frulanamad\u0131; yeniden dene':'Kalan say\u0131 do\u011Frulan\u0131yor\u2026'+countProgress):remainingLabel+number(remaining))+' \xB7 Y\xFCklenen: '+number(items.length);}
++  else {const remaining=perdeExactRemaining()??remainingDiscoveryCount();$('#count').textContent='Bu filtrede toplam: '+(requiresSource&&!perdeExactFiltered&&perdePendingSourceTotal===null?'do\u011Frulan\u0131yor':number(perdeExactFiltered?.total??perdePendingSourceTotal??catalogTotals))+' \xB7 '+(remaining===null?(discoveryCountsError?'Kalan say\u0131 do\u011Frulanamad\u0131; yeniden dene':(countProgress?'Tam say\u0131 hesaplan\u0131yor\u2026'+countProgress:'Tam say\u0131 iste\u011Fe ba\u011Fl\u0131')):remainingLabel+number(remaining))+' \xB7 Y\xFCklenen: '+number(items.length);}
+  }
+ };
+@@ -22434,2 +22449,4 @@
+   entry_default as default
+ };
++
++export {chronological};
 --- a/perde-daily/tests/empty-page-continuation.test.mjs
 +++ b/perde-daily/tests/empty-page-continuation.test.mjs
 @@ -7,6 +7,6 @@
