@@ -1,5 +1,5 @@
 diff --git a/perde-daily/public/app.js b/perde-daily/public/app.js
-index 97bc395..2dac6fb 100644
+index 97bc395..f3107eb 100644
 --- a/perde-daily/public/app.js
 +++ b/perde-daily/public/app.js
 @@ -1,6 +1,27 @@
@@ -95,7 +95,7 @@ index 97bc395..2dac6fb 100644
 +  if(key&&!chronologyShown.has(type)){
 +   if(d.results.length)chronologyShown.add(type);
 +   else if(d.perde_has_more&&d.perde_cursor)savedChronology(key,d.perde_cursor);
-+   else savedChronology(key,'');
++   else savedChronology(key,d.perde_terminal_checkpoint||'');
 +  }
 + }
 + return {type,page:d.page,more:d.perde_has_more??d.page<Math.min(d.total_pages,500),
@@ -626,6 +626,53 @@ index 0000000..dd5863e
 +  count_pending:!complete,perde_has_more:more,perde_cursor:more?JSON.stringify({type:'indexed-chronology',offset:next,signature}):null},
 +  {headers:{'Cache-Control':'private,no-store'}});
 +}
+diff --git a/perde-daily/src/memory-sql.mjs b/perde-daily/src/memory-sql.mjs
+index e4c9e04..a90ea0f 100644
+--- a/perde-daily/src/memory-sql.mjs
++++ b/perde-daily/src/memory-sql.mjs
+@@ -6,13 +6,29 @@ export function memoryDatabase(namespace,initSQL,wasm,onReplay=()=>{}){
+  function guarded(sql){const table=/^\s*INSERT(?:\s+OR\s+\w+)?\s+INTO\s+(marks|personal_ratings|user_preferences|platform_corrections)\b/i.exec(sql)?.[1],update=sql.search(/DO UPDATE SET/i);return table&&update>=0&&!/\bWHERE\b/i.test(sql.slice(update))?sql+' WHERE excluded.updated_at>='+table+'.updated_at':sql}
+  async function openSnapshot(){
+   const entry=namespace.getWithMetadata?await namespace.getWithMetadata('archive.sqlite.b64gz',{type:'text',cacheTtl:30}):{value:await namespace.get('archive.sqlite.b64gz')},encoded=entry.value;if(!encoded)throw Error('Özel arşiv dosyası bulunamadı.');lastSave=entry.metadata?.checkpointAt||0;stats.loadedRevision=entry.metadata?.revision||'initial';
+-  const bytes=await new Response(stream(Buffer.from(encoded,'base64')).pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
++  const compressed=Buffer.from(encoded,'base64');
++  if(compressed.length<18)throw Error('archive_snapshot_invalid');
++  // Checkpoints are written as a single gzip member. Its footer records the
++  // original byte count so decompression can write straight into the file image.
++  const bytes=new Uint8Array(compressed.readUInt32LE(compressed.length-4));
++  const reader=stream(compressed).pipeThrough(new DecompressionStream('gzip')).getReader();
++  let offset=0;
++  try{
++   for(;;){
++    const {done,value}=await reader.read();
++    if(done)break;
++    if(offset+value.length>bytes.length)throw Error('archive_snapshot_invalid');
++    bytes.set(value,offset);offset+=value.length;
++   }
++   if(offset!==bytes.length||offset<100)throw Error('archive_snapshot_invalid');
++  }finally{await reader.cancel();reader.releaseLock();}
+   const SQL=await initSQL({instantiateWasm(imports,receive){const instance=new WebAssembly.Instance(wasm,imports);receive(instance);return instance.exports}});
+-  return new SQL.Database(new Uint8Array(bytes));
++  // Transfer the decompressed image to MEMFS instead of copying the full archive.
++  return new SQL.Database(bytes,true);
+  }
+  const ready=(async()=>{
+   db=await openSnapshot();
+-  db.run('PRAGMA cache_size=-1024;CREATE INDEX IF NOT EXISTS marks_user_active_item ON marks(user_id,active,item_id,kind);CREATE INDEX IF NOT EXISTS marks_user_updated ON marks(user_id,updated_at);CREATE TABLE IF NOT EXISTS archive_applied_ops(id TEXT PRIMARY KEY,created_at INTEGER NOT NULL) WITHOUT ROWID;');stats.snapshotLoads++;
++  db.run('PRAGMA journal_mode=DELETE;PRAGMA cache_size=-1024;CREATE INDEX IF NOT EXISTS marks_user_active_item ON marks(user_id,active,item_id,kind);CREATE INDEX IF NOT EXISTS marks_user_updated ON marks(user_id,updated_at);CREATE TABLE IF NOT EXISTS archive_applied_ops(id TEXT PRIMARY KEY,created_at INTEGER NOT NULL) WITHOUT ROWID;');stats.snapshotLoads++;
+   recheckUntil=Date.now()+120000;await reconcile(true);
+  })();
+  async function reconcile(force=false){if(!namespace.list||!force&&Date.now()<nextScan)return;if(scanning)return scanning;
+@@ -44,7 +60,8 @@ export function memoryDatabase(namespace,initSQL,wasm,onReplay=()=>{}){
+   const pause=1100-(Date.now()-lastSave);if(pause>0)await new Promise(resolve=>setTimeout(resolve,pause));
+   // Public metadata is replaceable cache; keep the private snapshot bounded.
+   for(const table of ['catalog','perde_metadata','watch_availability','perde_imdb_links']){const n=run('SELECT COUNT(*) AS n FROM '+table).results[0].n;if(n>512)db.run('DELETE FROM '+table)}
+-  db.run('PRAGMA wal_checkpoint;VACUUM;');const bytes=db.export();
++  // The mutation queue holds the database stable while gzip reads the committed file.
++  const bytes=db.archiveBytes();
+   const compressed=await new Response(stream(bytes).pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+   await namespace.put('archive.sqlite.b64gz',Buffer.from(compressed).toString('base64'),{metadata:{checkpointAt:at,revision:id}});lastSave=Date.now();stats.snapshotWrites++;
+   if(namespace.delete){const old=journals.filter(k=>(k.metadata?.at||at)<at-86400000).slice(0,64);for(const k of old)if(run('SELECT id FROM archive_applied_ops WHERE id=?',[k.name]).results.length){try{await namespace.delete(k.name);journals=journals.filter(x=>x.name!==k.name)}catch{}}}
 diff --git a/perde-daily/src/snapshot-count.mjs b/perde-daily/src/snapshot-count.mjs
 index b0dd3a4..8025c29 100644
 --- a/perde-daily/src/snapshot-count.mjs
@@ -799,7 +846,7 @@ index 383a934..f73eab5 100644
    return Response.json(data, {headers: {'Cache-Control': 'private,no-store'}});
  }
 diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
-index e0ef66e..068a3a3 100644
+index e0ef66e..e7cf6fc 100644
 --- a/perde-daily/src/worker.mjs
 +++ b/perde-daily/src/worker.mjs
 @@ -1,5 +1,6 @@
@@ -815,7 +862,7 @@ index e0ef66e..068a3a3 100644
  const redirect=location=>new Response(null,{status:303,headers:{Location:location,'Cache-Control':'no-store'}});
  const ownerId='perde-owner';
 -const UI_BUILD='2026-12-02-metadata-audit-v5';
-+const UI_BUILD='2026-12-03-scroll-hide-sync-v24';
++const UI_BUILD='2026-12-03-archive-memory-v26';
  async function backup(env,account) {
    if(['durable','d1','kv'].includes(env.PERDE_STORE)&&env.ARCHIVE_STORE)return archiveStub(env).fetch('https://archive.internal/backup?user='+encodeURIComponent(account.id));
    const [marks,ratings,preferences]=await Promise.all([
@@ -899,10 +946,10 @@ index 7ed72a4..e873810 100644
    try {
 diff --git a/perde-daily/tests/chronology-batches.test.mjs b/perde-daily/tests/chronology-batches.test.mjs
 new file mode 100644
-index 0000000..44628a3
+index 0000000..acfa511
 --- /dev/null
 +++ b/perde-daily/tests/chronology-batches.test.mjs
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,77 @@
 +import test from 'node:test';
 +import assert from 'node:assert/strict';
 +import fs from 'node:fs';
@@ -965,13 +1012,20 @@ index 0000000..44628a3
 +   },all:()=>({results:[]})})})}
 +  });
 +  assert.equal(response.status,200);
++  return response.json();
 + }
 + await check(41,'owner',cursor);
 + await check(42,'owner',cursor);
 + await check(41,'other',cursor);
 + await check(41,'owner',{...cursor,day:'2020-01-01'});
 + await check(null,'owner',cursor);
-+ assert.deepEqual(pages,[12,1,1,1,1]);
++ const finished=await check(41,'owner',{...cursor,done:true});
++ assert.deepEqual(finished.results,[]);
++ assert.equal(finished.perde_scanned,0);
++ assert.equal(finished.perde_has_more,false);
++ assert.ok(finished.perde_terminal_checkpoint);
++ await check(42,'owner',{...cursor,done:true});
++ assert.deepEqual(pages,[12,1,1,1,1,1]);
 +});
 diff --git a/perde-daily/tests/empty-page-continuation.test.mjs b/perde-daily/tests/empty-page-continuation.test.mjs
 index 5dd8942..57e858c 100644
@@ -1148,7 +1202,7 @@ index 0000000..6005e9f
 +        self.assertEqual(later['through'],'1890-01-02')
 +        self.assertEqual([row['id'] for row in later['rows']],[1,2])
 diff --git a/perde-daily/vendor/application.mjs b/perde-daily/vendor/application.mjs
-index 9901131..ebf75fa 100644
+index 9901131..b58516f 100644
 --- a/perde-daily/vendor/application.mjs
 +++ b/perde-daily/vendor/application.mjs
 @@ -7607,7 +7607,9 @@ async function c11(n27) {
@@ -1188,7 +1242,16 @@ index 9901131..ebf75fa 100644
      return a12({ ok: true, changed: changed.flatMap(result => result.results || []) });
    }
    return await n19(env2.DB, i19), s18.ops.length && await env2.DB.batch(s18.ops.map((e15) => env2.DB.prepare(`INSERT INTO marks(user_id,kind,item_id,data,active,updated_at) VALUES(?,?,?,?,?,MAX(?,COALESCE((SELECT MAX(updated_at)+1 FROM marks WHERE user_id=?),1))) ON CONFLICT(user_id,kind,item_id) DO UPDATE SET data=excluded.data,active=excluded.active,updated_at=excluded.updated_at`).bind(i19.userId, e15.kind, e15.item.id, JSON.stringify(e15.item), +!!e15.active, Date.now(), i19.userId))), a12({ ok: true });
-@@ -21884,62 +21895,99 @@ async function cachedTitles(rows, type, db) {
+@@ -21472,7 +21483,7 @@ async function tmdbFetch(target, options = {}) {
+     const r21 = await fetch(target, typeof AbortSignal !== "undefined" && AbortSignal.timeout ? { signal: AbortSignal.timeout(12e3) } : void 0);
+     if (r21.ok && cache) {
+       try {
+-        await cache.put(key3, new Response(r21.clone().body, { headers: { "Content-Type": "application/json", "Cache-Control": "public,max-age=120" } }));
++        await cache.put(key3, new Response(r21.clone().body, { headers: { "Content-Type": "application/json", "Cache-Control": "public,max-age=" + (options.maxAge || 120) } }));
+       } catch {
+       }
+     }
+@@ -21884,67 +21895,106 @@ async function cachedTitles(rows, type, db) {
  // perde-cloudflare/src/chronology.mjs
  var allowed = ["language", "include_adult", "sort_by", "vote_count.gte", "with_genres", "without_genres", "with_origin_country", "with_original_language", "primary_release_year", "first_air_date_year", "with_runtime.gte", "with_runtime.lte", "primary_release_date.gte", "primary_release_date.lte", "first_air_date.gte", "first_air_date.lte"];
  var json2 = (d15, status = 200) => Response.json(d15, { status, headers: { "Cache-Control": "private,no-store" } });
@@ -1285,7 +1348,8 @@ index 9901131..ebf75fa 100644
 +        target.searchParams.set(date+".lte",descending ? state.bound || rangeEnd : rangeEnd);
 +        if(type==="tv")target.searchParams.set("include_null_first_air_dates","false");
 +        applyWatchDiscovery(target.searchParams,p14);
-+        const response=await tmdbFetch(target);
++        const historical=year&&Number(year)<new Date().getUTCFullYear()-1;
++        const response=await tmdbFetch(target,historical?{maxAge:21600}:undefined);
 +        if(!response.ok)throw Error("catalog_unavailable");
 +        const data=await response.json();
 +        if(!Array.isArray(data.results)||!Number.isFinite(data.total_results)||!Number.isFinite(data.total_pages))throw Error("invalid_upstream");
@@ -1325,7 +1389,14 @@ index 9901131..ebf75fa 100644
      if (p14.get("with_origin_country") && p14.get("country_mode") === "exclusive") {
        const details = await metadata(env3, type, collected);
        rows = details.filter((d15) => !d15.not_found && matchesCountryYear(d15, type, p14.get("with_origin_country"), "", "", "exclusive")).map((d15) => detailedRow(d15, type));
-@@ -22182,8 +22230,6 @@ function patchClient(source) {
+     }
+-    return json2({ page: Number(p14.get("page")) || 1, total_pages: state.done ? Number(p14.get("page")) || 1 : 500, total_results: state.total, results: rows, perde_cursor: state.done ? null : JSON.stringify(state), perde_has_more: !state.done, perde_scanned: scanned });
++    const checkpoint=state.done&&state.account&&Number.isSafeInteger(state.revision)?JSON.stringify(state):null;
++    return json2({ page: Number(p14.get("page")) || 1, total_pages: state.done ? Number(p14.get("page")) || 1 : 500, total_results: state.total, results: rows, perde_cursor: state.done ? null : JSON.stringify(state), perde_terminal_checkpoint:checkpoint, perde_has_more: !state.done, perde_scanned: scanned });
+   } catch {
+     return json2({ error: "catalog_unavailable" }, 502);
+   }
+@@ -22182,8 +22232,6 @@ function patchClient(source) {
    source = source.replace("function remainingArchiveCount(){", "function remainingArchiveCount(){if(usingFull()&&libraryStats)return libraryCountBreakdown().remaining;");
    source = source.replace("syncBusy=true;try{const d=await checkedFetch('/api/marks');", "syncBusy=true;try{const revisionResponse=await fetch('/api/marks?perde_revision=1',{cache:'no-store'});if(revisionResponse.ok&&(await revisionResponse.json()).revision===personalRevision)return;const d=await checkedFetch('/api/marks');");
    source = source.replace("catch(e){syncMessage(e.message);$('#account').textContent='Hesap ba\u011Flant\u0131s\u0131 kurulamad\u0131.'}", "catch(e){syncMessage(e.message);$('#account').textContent='Hesap ba\u011Flant\u0131s\u0131 kurulamad\u0131.';$('#badge').textContent='Y\xFCklenemedi';$('#count').textContent='Ki\u015Fisel kay\u0131tlar okunamad\u0131; bu, kay\u0131tlar\u0131n\u0131n silindi\u011Fi anlam\u0131na gelmez.'}");
@@ -1334,7 +1405,7 @@ index 9901131..ebf75fa 100644
    const reset = "if(!append)window.PerdeFeatures?.resetPaging();";
    if (!source.includes(reset)) throw Error("paging_reset_marker_missing");
    source = source.replace(reset, "if(!append){window.PerdeFeatures?.resetPaging();perdeEmptyPages=0;perdeExactFiltered=null;perdePendingSourceTotal=null;perdeSourceCursors={movie:null,tv:null};}");
-@@ -22217,16 +22263,16 @@ render=function(preserveScroll=false){perdeOriginalRender(preserveScroll);perdeS
+@@ -22217,16 +22265,16 @@ render=function(preserveScroll=false){perdeOriginalRender(preserveScroll);perdeS
   if(catalogBusy&&!items.length){$('#grid').innerHTML='<div class="empty">Se\xE7imlerine g\xF6re yap\u0131mlar y\xFCkleniyor\u2026</div>';$('#count').textContent='Sonu\xE7lar y\xFCkleniyor\u2026';return;}
   if(!$('#search').value.trim()&&$('#sort').value!=='recommended'){
    if(usingFull()){$('#count').textContent=libraryStats?'Bu filtrede toplam: '+number(libraryCountBreakdown().total)+' \xB7 '+remainingLabel+number(libraryCountBreakdown().remaining):'Kalan say\u0131 do\u011Frulan\u0131yor\u2026';}
@@ -1355,9 +1426,45 @@ index 9901131..ebf75fa 100644
  };
  `;
    source = source.replace("function queueMarkSave(){", "function queueMarkSave(){perdeUpdateCountsAfterMarks();");
-@@ -22433,3 +22479,5 @@ export {
+@@ -22433,3 +22481,5 @@ export {
    attachIMDb,
    entry_default as default
  };
 +
 +export {chronological};
+diff --git a/perde-daily/vendor/sqlite-runtime.cjs b/perde-daily/vendor/sqlite-runtime.cjs
+index 2283a7c..c3d5fa6 100644
+--- a/perde-daily/vendor/sqlite-runtime.cjs
++++ b/perde-daily/vendor/sqlite-runtime.cjs
+@@ -71,8 +71,8 @@ var initSqlJs = function (moduleConfig) {
+         // meaning that all of it runs inside of this promise. If anything throws an exception, our promise will abort
+ var k;k||=typeof Module != 'undefined' ? Module : {};var aa=!!globalThis.window,ca=!!globalThis.WorkerGlobalScope,da=globalThis.process?.versions?.node&&globalThis.process?.type!="renderer";
+ k.onRuntimeInitialized=function(){function a(f,h){tb(f,h instanceof Error?h.message:String(h),-1)}function b(f,h){switch(typeof h){case "boolean":kc(f,h?1:0);break;case "number":lc(f,h);break;case "string":mc(f,h,m(h),-1);break;case "object":if(h===null)ub(f);else if(h.length!=null){var p=ea(h.length);u.set(h,p);nc(f,p,h.length,-1);y(p)}else tb(f,"Wrong API use : tried to return a value of an unknown type ("+h+").",-1);break;default:ub(f)}}function d(f,h){for(var p=[],q=0;q<f;q+=1){var t=A(h+4*q,
+-"i32"),w=oc(t);if(w===1||w===2)t=pc(t);else if(w===3)w=vb(t),t=qc(t),t=B(t,w,!0);else if(w===4){w=t;t=vb(w);w=rc(w);for(var x=new Uint8Array(t),G=0;G<t;G+=1)x[G]=u[w+G];t=x}else t=null;p.push(t)}return p}function c(f,h){this.Ua=f;this.db=h;this.Sa=1;this.qb=[]}function e(f,h){this.db=h;this.jb=fa(f);if(this.jb===null)throw Error("Unable to allocate memory for the SQL string");this.ob=this.jb;this.ab=this.wb=null}function g(f){this.filename="dbfile_"+(4294967295*Math.random()>>>0);f!=null&&ja(this.filename,
+-f);this.handleError(z(this.filename,v));this.db=A(v,"i32");sc(this.db);this.pb={};this.Xa=new Map}function n(f,h){return f.replace(/[A-Z]/g,function(p){return p.toLowerCase()})+":"+h}function r(f){f.forEach(ka)}var v=la(4),l=k.cwrap,z=l("sqlite3_open","number",["string","number"]),F=l("sqlite3_close_v2","number",["number"]),ba=l("sqlite3_backup_init","number",["number","string","number","string"]),za=l("sqlite3_backup_step","number",["number","number"]),ma=l("sqlite3_backup_finish","number",["number"]),
++"i32"),w=oc(t);if(w===1||w===2)t=pc(t);else if(w===3)w=vb(t),t=qc(t),t=B(t,w,!0);else if(w===4){w=t;t=vb(w);w=rc(w);for(var x=new Uint8Array(t),G=0;G<t;G+=1)x[G]=u[w+G];t=x}else t=null;p.push(t)}return p}function c(f,h){this.Ua=f;this.db=h;this.Sa=1;this.qb=[]}function e(f,h){this.db=h;this.jb=fa(f);if(this.jb===null)throw Error("Unable to allocate memory for the SQL string");this.ob=this.jb;this.ab=this.wb=null}function g(f,takeOwnership){this.filename="dbfile_"+(4294967295*Math.random()>>>0);f!=null&&ja(this.filename,
++f,takeOwnership);this.handleError(z(this.filename,v));this.db=A(v,"i32");sc(this.db);this.pb={};this.Xa=new Map}function n(f,h){return f.replace(/[A-Z]/g,function(p){return p.toLowerCase()})+":"+h}function r(f){f.forEach(ka)}var v=la(4),l=k.cwrap,z=l("sqlite3_open","number",["string","number"]),F=l("sqlite3_close_v2","number",["number"]),ba=l("sqlite3_backup_init","number",["number","string","number","string"]),za=l("sqlite3_backup_step","number",["number","number"]),ma=l("sqlite3_backup_finish","number",["number"]),
+ Aa=l("sqlite3_exec","number",["number","number","number","number","number"]),ha=l("sqlite3_changes","number",["number"]),Ba=l("sqlite3_sql","string",["number"]),N=l("sqlite3_normalized_sql","string",["number"]),Ua=l("sqlite3_prepare_v2","number",["number","number","number","number","number"]),tc=l("sqlite3_bind_text","number",["number","number","number","number","number"]),xb=l("sqlite3_bind_blob","number",["number","number","number","number","number"]),uc=l("sqlite3_bind_double","number",["number",
+ "number","number"]),vc=l("sqlite3_bind_int","number",["number","number","number"]),wc=l("sqlite3_bind_parameter_index","number",["number","string"]),xc=l("sqlite3_step","number",["number"]),ia=l("sqlite3_errmsg","string",["number"]),yc=l("sqlite3_column_count","number",["number"]),zc=l("sqlite3_data_count","number",["number"]),Ac=l("sqlite3_column_double","number",["number","number"]),Bc=l("sqlite3_column_text","number",["number","number"]),Cc=l("sqlite3_column_blob","number",["number","number"]),
+ yb=l("sqlite3_column_bytes","number",["number","number"]),Dc=l("sqlite3_column_type","number",["number","number"]),Ec=l("sqlite3_column_name","string",["number","number"]),Fc=l("sqlite3_reset","number",["number"]),Gc=l("sqlite3_clear_bindings","number",["number"]),Hc=l("sqlite3_finalize","number",["number"]),zb=l("sqlite3_create_function_v2","number","number string number number number number number number number".split(" ")),oc=l("sqlite3_value_type","number",["number"]),vb=l("sqlite3_value_bytes",
+@@ -93,7 +93,7 @@ x===6)throw Error("Unable to export: SQLite is busy or locked. Finish active wri
+ return this};g.prototype.Rb=function(f,h){function p(D){x.has(D)||x.set(D,q());return x.get(D)}var q=h.init||function(){return null},t=h.finalize||function(D){return D},w=h.step;if(!w)throw"An aggregate function must have a step function in "+f;var x=new Map;h=n(f,w.length-1);this.Xa.has(h)&&(r(this.Xa.get(h)),this.Xa.delete(h));var G=ra(function(D,K,U){var T=Ab(D,1),Wa=p(T);K=d(K,U);Wa=[Wa].concat(K);try{x.set(T,w.apply(null,Wa))}catch(Ic){x.delete(T),a(D,Ic)}},"viii"),S=ra(function(D){var K=Ab(D,
+ 1);try{var U=t(p(K))}catch(T){x.delete(K);a(D,T);return}b(D,U);x.delete(K)},"vi");this.Xa.set(h,[G,S]);this.handleError(zb(this.db,f,w.length-1,1,0,0,G,S,0));return this};g.prototype.hc=function(f){this.eb&&(Bb(this.db,0,0),ka(this.eb),this.eb=void 0);if(!f)return this;this.eb=ra(function(h,p,q,t,w){switch(p){case 18:h="insert";break;case 23:h="update";break;case 9:h="delete";break;default:throw"unknown operationCode in updateHook callback: "+p;}q=B(q);t=B(t);if(w>Number.MAX_SAFE_INTEGER)throw"rowId too big to fit inside a Number";
+ f(h,q,t,Number(w))},"viiiij");Bb(this.db,this.eb,0);return this};c.prototype.bind=c.prototype.bind;c.prototype.step=c.prototype.step;c.prototype.get=c.prototype.get;c.prototype.getColumnNames=c.prototype.tb;c.prototype.getAsObject=c.prototype.Fb;c.prototype.getSQL=c.prototype.$b;c.prototype.getNormalizedSQL=c.prototype.Xb;c.prototype.run=c.prototype.run;c.prototype.reset=c.prototype.reset;c.prototype.freemem=c.prototype.freemem;c.prototype.free=c.prototype.cb;e.prototype.next=e.prototype.next;e.prototype.getRemainingSQL=
+-e.prototype.Yb;g.prototype.run=g.prototype.run;g.prototype.exec=g.prototype.exec;g.prototype.each=g.prototype.Tb;g.prototype.prepare=g.prototype.xb;g.prototype.iterateStatements=g.prototype.ac;g.prototype["export"]=g.prototype.Vb;g.prototype.close=g.prototype.close;g.prototype.handleError=g.prototype.handleError;g.prototype.getRowsModified=g.prototype.Zb;g.prototype.create_function=g.prototype.Sb;g.prototype.create_aggregate=g.prototype.Rb;g.prototype.updateHook=g.prototype.hc;k.Database=g};
++e.prototype.Yb;g.prototype.run=g.prototype.run;g.prototype.exec=g.prototype.exec;g.prototype.each=g.prototype.Tb;g.prototype.prepare=g.prototype.xb;g.prototype.iterateStatements=g.prototype.ac;g.prototype["export"]=g.prototype.Vb;g.prototype.archiveBytes=function(){if(!this.db)throw Error("Database closed");var file=C(this.filename).node;return file.Ta.subarray(0,file.Va)};g.prototype.close=g.prototype.close;g.prototype.handleError=g.prototype.handleError;g.prototype.getRowsModified=g.prototype.Zb;g.prototype.create_function=g.prototype.Sb;g.prototype.create_aggregate=g.prototype.Rb;g.prototype.updateHook=g.prototype.hc;k.Database=g};
+ var sa="./this.program",ta=(a,b)=>{throw b;},ua=globalThis.document?.currentScript?.src;typeof __filename!="undefined"?ua=__filename:ca&&(ua=(self.location?.href||'https://sqlite.invalid/'));var va="",wa,xa;
+ if(da){var fs=require("node:fs");va=(typeof __dirname!=="undefined"?__dirname:"/")+"/";xa=a=>{a=ya(a)?new URL(a):a;return fs.readFileSync(a)};wa=async a=>{a=ya(a)?new URL(a):a;return fs.readFileSync(a,void 0)};process.argv.length>1&&(sa=process.argv[1].replace(/\\/g,"/"));process.argv.slice(2);typeof module!="undefined"&&(module.exports=k);ta=(a,b)=>{process.exitCode=a;throw b;}}else if(aa||ca){try{va=(new URL(".",ua)).href}catch{}ca&&(xa=a=>{var b=new XMLHttpRequest;b.open("GET",a,!1);b.responseType="arraybuffer";b.send(null);return new Uint8Array(b.response)});
+ wa=async a=>{if(ya(a))return new Promise((d,c)=>{var e=new XMLHttpRequest;e.open("GET",a,!0);e.responseType="arraybuffer";e.onload=()=>{e.status==200||e.status==0&&e.response?d(e.response):c(e.status)};e.onerror=c;e.send(null)});var b=await fetch(a,{credentials:"same-origin"});if(b.ok)return b.arrayBuffer();throw Error(b.status+" : "+b.url);}}var Ca=console.log.bind(console),E=console.error.bind(console),Da,Ea=!1,Fa,ya=a=>a.startsWith("file://");
+@@ -128,9 +128,9 @@ function bc(a,b,d){Ub(a,b,{mode:d&4095|b.mode&-4096,ctime:Date.now(),Eb:!1})}fun
+ function fc(a,b,d=438){if(a==="")throw new O(44);if(typeof b=="string"){var c={r:0,"r+":2,w:577,"w+":578,a:1089,"a+":1090}[b];if(typeof c=="undefined")throw Error(`Unknown file open mode: ${b}`);b=c}d=b&64?d&4095|32768:0;if(typeof a=="object")c=a;else{var e=a.endsWith("/");a=C(a,{fb:!(b&131072),cc:!0});c=a.node;a=a.path}var g=!1;if(b&64)if(c){if(b&128)throw new O(20);}else{if(e)throw new O(31);c=Wb(a,d|511,0);g=!0}if(!c)throw new O(44);(c.mode&61440)===8192&&(b&=-513);if(b&65536&&!Q(c.mode))throw new O(54);
+ if(!g&&(c?(c.mode&61440)===40960?e=32:(e=["r","w","rw"][b&3],b&512&&(e+="w"),e=Q(c.mode)&&(e!=="r"||b&576)?31:Ob(c,e)):e=44,e))throw new O(e);b&512&&!g&&(e=c,e=typeof e=="string"?C(e,{fb:!0}).node:e,dc(null,e,0));b&=-131713;e=Sb({node:c,path:Lb(c),flags:b,seekable:!0,position:0,Pa:c.Pa,fc:[],error:!1});e.Pa.open&&e.Pa.open(e);g&&cc(c,d&511);!k.logReadFiles||b&1||a in Ib||(Ib[a]=1,E(`read file: ${a}`));return e}
+ function hc(a){if(a.fd===null)throw new O(8);a.ub&&(a.ub=null);a.node?.dc();try{a.Pa.close&&a.Pa.close(a)}catch(b){throw b;}finally{Eb[a.fd]=null}a.fd=null}function ic(a,b,d){if(a.fd===null)throw new O(8);if(!a.seekable||!a.Pa.Ya)throw new O(70);if(d!=0&&d!=1&&d!=2)throw new O(28);a.position=a.Pa.Ya(a,b,d);a.fc=[]}
+-function jc(a,b,d,c,e){if(c<0||e<0)throw new O(28);if(a.fd===null)throw new O(8);if((a.flags&2097155)===0)throw new O(8);if(Q(a.node.mode))throw new O(31);if(!a.Pa.write)throw new O(28);a.seekable&&a.flags&1024&&ic(a,0,2);var g=typeof e!="undefined";if(!g)e=a.position;else if(!a.seekable)throw new O(70);b=a.Pa.write(a,b,d,c,e,void 0);g||(a.position+=b);return b}
++function jc(a,b,d,c,e,takeOwnership){if(c<0||e<0)throw new O(28);if(a.fd===null)throw new O(8);if((a.flags&2097155)===0)throw new O(8);if(Q(a.node.mode))throw new O(31);if(!a.Pa.write)throw new O(28);a.seekable&&a.flags&1024&&ic(a,0,2);var g=typeof e!="undefined";if(!g)e=a.position;else if(!a.seekable)throw new O(70);b=a.Pa.write(a,b,d,c,e,takeOwnership);g||(a.position+=b);return b}
+ function Jc(){var a,b,d;Gb=!0;a??=k.stdin;b??=k.stdout;d??=k.stderr;a?X("stdin",a):Zb("/dev/tty","/dev/stdin");b?X("stdout",null,b):Zb("/dev/tty","/dev/stdout");d?X("stderr",null,d):Zb("/dev/tty1","/dev/stderr");fc("/dev/stdin",0);fc("/dev/stdout",1);fc("/dev/stderr",1)}
+-function ja(a,b){var d="/",c=a;d&&(d=typeof d=="string"?d:Lb(d),c=a?ab(d+"/"+a):d);a=wb(!0,!0);c=Xb(c,a);b&&(typeof b=="string"&&(b=ib(b)),b.subarray||(b=new Uint8Array(b)),cc(c,a|146),d=fc(c,577),jc(d,b,0,b.length,0),hc(d),cc(c,a))}
++function ja(a,b,takeOwnership){var d="/",c=a;d&&(d=typeof d=="string"?d:Lb(d),c=a?ab(d+"/"+a):d);a=wb(!0,!0);c=Xb(c,a);b&&(typeof b=="string"&&(b=ib(b)),b.subarray||(b=new Uint8Array(b)),cc(c,a|146),d=fc(c,577),jc(d,b,0,b.length,0,takeOwnership),hc(d),cc(c,a))}
+ function X(a,b,d){a=ab("/dev/"+a);var c=wb(!!b,!!d);X.Jb??(X.Jb=64);var e=X.Jb++<<8|0;lb(e,{open(g){g.seekable=!1},close(){d?.buffer?.length&&d(10)},read(g,n,r,v){for(var l=0,z=0;z<v;z++){try{var F=b()}catch(ba){throw new O(29);}if(F===void 0&&!l)throw new O(6);if(F===null||F===void 0)break;l++;n[r+z]=F}l&&(g.node.atime=Date.now());return l},write(g,n,r,v){for(var l=0;l<v;l++)try{d(n[r+l])}catch(z){throw new O(29);}v&&(g.node.mtime=g.node.ctime=Date.now());return l}});Yb(a,c,e)}var Y={},I,J,L;
+ function Kc(a,b,d=!1){if(b.charAt(0)==="/")return b;a=a===-100?"/":V(a).path;if(b.length==0){if(!d)throw new O(44);return a}return a+"/"+b}
+ function Lc(a,b){J[a>>2]=b.dev;J[a+4>>2]=b.mode;J[a+8>>2]=b.nlink;J[a+12>>2]=b.uid;J[a+16>>2]=b.gid;J[a+20>>2]=b.rdev;L[a+24>>3]=BigInt(b.size);I[a+32>>2]=4096;I[a+36>>2]=b.blocks;var d=b.atimeMs??b.atime.getTime(),c=b.mtimeMs??b.mtime.getTime(),e=b.ctimeMs??b.ctime.getTime();L[a+40>>3]=BigInt(Math.floor(d/1E3));J[a+48>>2]=Math.floor(d%1E3*1E6);L[a+56>>3]=BigInt(Math.floor(c/1E3));J[a+64>>2]=Math.floor(c%1E3*1E6);L[a+72>>3]=BigInt(Math.floor(e/1E3));J[a+80>>2]=Math.floor(e%1E3*1E6);L[a+88>>3]=BigInt(b.ino);
