@@ -1,5 +1,5 @@
 diff --git a/perde-daily/public/app.js b/perde-daily/public/app.js
-index 97bc395..f2a54df 100644
+index 97bc395..2dac6fb 100644
 --- a/perde-daily/public/app.js
 +++ b/perde-daily/public/app.js
 @@ -1,6 +1,27 @@
@@ -174,12 +174,25 @@ index 97bc395..f2a54df 100644
  $('#export').onclick=async()=>{try{if(!syncReady)throw Error('Hesap bağlantısı gerekli.');await flushSync();if(pendingOps.length)throw Error('Kaydedilmemiş işlemler var. Eşitleme tamamlanınca tekrar dene.');const r=await fetch('/api/backup',{cache:'no-store'});if(!r.ok)throw Error('Tam yedek alınamadı.');const d=await r.json();d.watched=watched;d.hidden=hiddenItems;d.wishlist=wishlist;d.preferences={};for(const k of ['perde-preferences','perde-platform-preferences']){const v=localStorage.getItem(k);if(v)d.preferences[k]=JSON.parse(v)}const u=URL.createObjectURL(new Blob([JSON.stringify(d,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=u;a.download='perde-tam-yedek.json';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);$('#backupstatus').textContent='Listeler, kişisel puanlar ve tercihler yedeklendi.'}catch(e){$('#backupstatus').textContent=e.message}};$('#import').onclick=()=>$('#file').click();$('#file').onchange=async e=>{try{if(!syncReady)throw Error();const f=e.target.files[0];if(!f)return;if(f.size>50000000)throw Error();const d=JSON.parse(await f.text());if(![1,2,3,4].includes(d.version)||!d.watched||Array.isArray(d.watched)||typeof d.watched!=='object')throw Error();if(d.hidden&&(typeof d.hidden!=='object'||Array.isArray(d.hidden)))throw Error();for(const [k,x]of Object.entries({...d.watched,...(d.hidden||{}),...(d.wishlist||{})})){if(!x||x.id!==k||! /^(demo-\d+|movie-\d+|tv-\d+)$/.test(k)||typeof x.title!=='string'||!Array.isArray(x.genres)||!['movie','tv'].includes(x.type)||typeof x.year!=='number'||(x.rating!=null&&typeof x.rating!=='number')||(x.poster!=null&&!/^\/[a-zA-Z0-9._-]+$/.test(x.poster)))throw Error();x.color='#496355'}if(d.wishlist&&(typeof d.wishlist!=='object'||Array.isArray(d.wishlist)))throw Error();if(d.version===4){if(!Array.isArray(d.personalRatings)||d.personalRatings.some(r=>!Number.isInteger(r.rating)||r.rating<1||r.rating>10||!r.item||!/^(movie|tv)-\d+$/.test(r.item.id)||typeof r.item.title!=='string'||!Array.isArray(r.item.genres)))throw Error();for(const r of d.personalRatings){if(!syncReady)throw Error();const response=await fetch('/api/personal-ratings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({userId:syncUser.id,...r})});if(!response.ok)throw Error('Puan aktarımı tamamlanamadı; yedeği tekrar yükleyebilirsin.')}for(const k of ['perde-preferences','perde-platform-preferences'])if(d.preferences?.[k]&&typeof d.preferences[k]==='object')localStorage.setItem(k,JSON.stringify(d.preferences[k]));}wishlist={...wishlist,...(d.wishlist||{})};watched={...watched,...d.watched};hiddenItems={...hiddenItems,...(d.hidden||{})};save();render();$('#backupstatus').textContent='Yedek başarıyla birleştirildi. Puan ve tercihleri görmek için sayfayı yenile.'}catch{$('#backupstatus').textContent='Yedek okunamadı. Geçerli bir Perde JSON yedeği seç.'}e.target.value=''};legacy={watched:{...watched},hidden:{...hiddenItems}};watched={};hiddenItems={};render();queueMicrotask(async()=>{updateGenreOptions();void countries();void refresh();await initSync()});
  
  document.querySelectorAll('[data-type]').forEach(b=>b.onclick=()=>{$('#type').value=b.dataset.type;updateGenreOptions();refresh()});
-@@ -262,15 +355,16 @@ async function flushSync(){if(syncTimer!==null){clearTimeout(syncTimer);syncTime
+@@ -253,24 +346,25 @@ async function saveMarksMirror(user,revision,data){
+   if(db)db.transaction('accounts','readwrite').objectStore('accounts').put({format:2,revision,data},user);
+  }catch{}
+ }
+-async function checkedFetch(path,options){const r=await fetch(path,options);if(!r.ok){if(r.status===409){syncReady=false;throw Error('Hesap değişmiş veya uygulama güncellenmiş. Güvenli devam etmek için sayfayı yenile.')}if(r.status===401){syncReady=false;$('#signin').hidden=false;throw Error('Eşitlemek için aynı ChatGPT hesabınla giriş yap.')}throw Error('Eşitlenemedi. Bu sayfayı kapatmadan yeniden dene.')}return r.json()}
++async function checkedFetch(path,options){const r=await fetch(path,options);if(!r.ok){if(r.status===409){syncReady=false;throw Error('Hesap değişmiş veya uygulama güncellenmiş. Güvenli devam etmek için sayfayı yenile.')}if(r.status===401){syncReady=false;$('#signin').hidden=false;throw Error('Eşitlemek için aynı ChatGPT hesabınla giriş yap.')}const error=Error('Hesap eşitlemesi tamamlanamadı.');error.status=r.status;throw error}return r.json()}
+ // Keep only unsent operations locally; the complete archive is read from the server.
+ function cache(){if(!syncUser)return false;const key='perde-account-'+syncUser.id,value=JSON.stringify({pending:pendingOps});try{localStorage.setItem(key,value)}catch{try{localStorage.removeItem('perde-filter-membership-v2');localStorage.setItem(key,value)}catch{return false}}return true}
+-let syncTimer=null;
+-function scheduleSync(){if(syncTimer!==null)return;syncTimer=setTimeout(()=>{syncTimer=null;flushSync()},800)}
+-async function flushSync(){if(syncTimer!==null){clearTimeout(syncTimer);syncTimer=null}if(syncBusy||!syncReady)return;syncBusy=true;cache();try{while(pendingOps.length){syncMessage('Değişiklikler hesabına kaydediliyor…');const ops=pendingOps.slice(0,100);await checkedFetch('/api/marks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ops,userId:syncUser.id})});pendingOps.splice(0,ops.length);cache()}syncMessage('Hesabına kaydedildi · Cihazların arasında eşitlenir.');loadLibraryStats()}catch(e){syncMessage(e.message);cache()}finally{syncBusy=false}}
++let syncTimer=null,syncRetryDelay=1000;
++function scheduleSync(delay=800){if(syncTimer!==null)return;syncTimer=setTimeout(()=>{syncTimer=null;void flushSync()},delay)}
++async function flushSync(){if(syncTimer!==null){clearTimeout(syncTimer);syncTimer=null}if(syncBusy||!syncReady)return;syncBusy=true;cache();try{while(pendingOps.length){syncMessage('Değişiklikler hesabına kaydediliyor…');const ops=pendingOps.slice(0,40);await checkedFetch('/api/marks',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ops,userId:syncUser.id}),signal:AbortSignal.timeout(12000)});pendingOps.splice(0,ops.length);cache()}syncRetryDelay=1000;syncMessage('Hesabına kaydedildi · Cihazların arasında eşitlenir.');loadLibraryStats()}catch(e){const saved=cache();if(syncReady&&(!e.status||e.status>=500||e.status===429)){syncMessage(saved?'Bekleyen değişiklikler cihazda saklandı. Eşitleme otomatik yeniden denenecek.':'Bekleyen değişiklikler açık sayfada tutuluyor. Eşitleme otomatik yeniden denenecek.');scheduleSync(syncRetryDelay);syncRetryDelay=Math.min(syncRetryDelay*2,15000)}else syncMessage(e.message)}finally{syncBusy=false}}
  let syncInitialization=null;
  function initSync(){return syncInitialization||=(initializeAccount().finally(()=>{syncInitialization=null}));}
  async function initializeAccount(){try{const d=await checkedFetch('/api/marks');if(syncUser&&syncUser.id!==d.user.id){cache();pendingOps=[]}syncUser=d.user;responseCache.setOwner(d.user.id);$('#migrate').hidden=!d.user.canImportLegacy;watched=d.watched;hiddenItems=d.hidden;wishlist=d.wishlist||{};baseline=structuredClone(cleanMaps(d));syncReady=true;$('#account').textContent='Giriş yapılan hesap: '+d.user.name+' · Değişikliklerin yalnızca bu hesaba kaydedilir.';$('#signin').hidden=true;try{const c=JSON.parse(localStorage.getItem('perde-account-'+syncUser.id)||'null');if(c?.pending?.length){pendingOps=c.pending;for(const op of pendingOps){const m=op.kind==='watched'?watched:op.kind==='wishlist'?wishlist:hiddenItems;if(op.active)m[op.item.id]=op.item;else delete m[op.item.id]}baseline=structuredClone({watched,hidden:hiddenItems,wishlist})}}catch{}cache();try{window.PerdeFeatures?.marksChanged?.()}catch{}render();syncMessage('Hesabın bağlı · Telefon ve bilgisayarda aynı hesabı kullan.');await flushSync()}catch(e){syncMessage(e.message);$('#account').textContent='Hesap bağlantısı kurulamadı.'}}
 -async function pullSync(){if(!syncReady||syncBusy||pendingOps.length){if(pendingOps.length)flushSync();return}syncBusy=true;try{const d=await checkedFetch('/api/marks');if(d.user.id!==syncUser.id){location.reload();return}if(!pendingOps.length){if(JSON.stringify(cleanMaps(d))!==JSON.stringify(baseline))responseCache.clear();watched=d.watched;hiddenItems=d.hidden;wishlist=d.wishlist||{};baseline=structuredClone(cleanMaps(d));cache();try{window.PerdeFeatures?.marksChanged?.()}catch{}render();loadLibraryStats();syncMessage('Eşitlendi · Telefon ve bilgisayarda aynı hesabı kullan.')}}catch(e){syncMessage(e.message)}finally{syncBusy=false;if(pendingOps.length)flushSync()}}
-+async function pullSync(){if(window.PerdeBatchSelection?.busy())return;const viewGeneration=bulkViewGeneration;if(!syncReady||syncBusy||pendingOps.length){if(pendingOps.length)flushSync();return}syncBusy=true;try{const d=await checkedFetch('/api/marks');if(d.user.id!==syncUser.id){location.reload();return}if(viewGeneration!==bulkViewGeneration)return;if(!pendingOps.length){if(JSON.stringify(cleanMaps(d))!==JSON.stringify(baseline))responseCache.clear();watched=d.watched;hiddenItems=d.hidden;wishlist=d.wishlist||{};baseline=structuredClone(cleanMaps(d));cache();try{window.PerdeFeatures?.marksChanged?.()}catch{}render();loadLibraryStats();syncMessage('Eşitlendi · Telefon ve bilgisayarda aynı hesabı kullan.')}}catch(e){syncMessage(e.message)}finally{syncBusy=false;if(pendingOps.length)flushSync()}}
++async function pullSync(){if(window.PerdeBatchSelection?.busy())return;const viewGeneration=bulkViewGeneration;if(!syncReady||syncBusy||pendingOps.length){if(pendingOps.length&&syncTimer===null)void flushSync();return}syncBusy=true;try{const d=await checkedFetch('/api/marks');if(d.user.id!==syncUser.id){location.reload();return}if(viewGeneration!==bulkViewGeneration)return;if(!pendingOps.length){if(JSON.stringify(cleanMaps(d))!==JSON.stringify(baseline))responseCache.clear();watched=d.watched;hiddenItems=d.hidden;wishlist=d.wishlist||{};baseline=structuredClone(cleanMaps(d));cache();try{window.PerdeFeatures?.marksChanged?.()}catch{}render();loadLibraryStats();syncMessage('Eşitlendi · Telefon ve bilgisayarda aynı hesabı kullan.')}}catch(e){syncMessage(e.message)}finally{syncBusy=false;if(pendingOps.length)flushSync()}}
  $('#retrySync').onclick=()=>syncReady?(pendingOps.length?flushSync():pullSync()):initSync();
  $('#migrate').onclick=()=>{if(!syncUser?.canImportLegacy)return;if(!syncReady){syncMessage('Önce hesabına giriş yap.');return}watched={...watched,...legacy.watched};hiddenItems={...hiddenItems,...legacy.hidden};save();render();$('#backupstatus').textContent='Eski tarayıcı kayıtları hesabına eklenmek üzere alındı.'};
  window.addEventListener('focus',pullSync);window.addEventListener('online',()=>syncReady?flushSync():initSync());setInterval(pullSync,15000);
@@ -786,7 +799,7 @@ index 383a934..f73eab5 100644
    return Response.json(data, {headers: {'Cache-Control': 'private,no-store'}});
  }
 diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
-index e0ef66e..7d59afd 100644
+index e0ef66e..068a3a3 100644
 --- a/perde-daily/src/worker.mjs
 +++ b/perde-daily/src/worker.mjs
 @@ -1,5 +1,6 @@
@@ -802,7 +815,7 @@ index e0ef66e..7d59afd 100644
  const redirect=location=>new Response(null,{status:303,headers:{Location:location,'Cache-Control':'no-store'}});
  const ownerId='perde-owner';
 -const UI_BUILD='2026-12-02-metadata-audit-v5';
-+const UI_BUILD='2026-12-03-scroll-hide-v23';
++const UI_BUILD='2026-12-03-scroll-hide-sync-v24';
  async function backup(env,account) {
    if(['durable','d1','kv'].includes(env.PERDE_STORE)&&env.ARCHIVE_STORE)return archiveStub(env).fetch('https://archive.internal/backup?user='+encodeURIComponent(account.id));
    const [marks,ratings,preferences]=await Promise.all([
@@ -820,7 +833,7 @@ index e0ef66e..7d59afd 100644
        else if(path==='/api/platforms'&&request.method==='GET') response=await platforms(request,env,ctx);
        else if(path==='/api/catalog'&&request.method==='GET'&&/^(movie|tv)\/\d+$/.test(url.searchParams.get('path')||'')) {
          const [type,id]=url.searchParams.get('path').split('/');response=json(await detail(env,type,Number(id),ctx));
-@@ -142,13 +150,18 @@ export default {
+@@ -142,13 +150,19 @@ export default {
          const rows=await env.DB.prepare('SELECT snapshot FROM catalog WHERE adult=0 ORDER BY detail_at DESC LIMIT 100').all();response=json({results:rows.results.map(x=>JSON.parse(x.snapshot))});
        } else {
          let applicationRequest=request;
@@ -831,7 +844,8 @@ index e0ef66e..7d59afd 100644
            applicationRequest=new Request(target,request);
          }
 -        if(env.PERDE_STORE==='kv'){
-+        if(env.PERDE_STORE==='kv'&&path!=='/api/marks-bulk'){
++        const markWrite=request.method==='POST'&&(path==='/api/marks'||bulkPost);
++        if(env.PERDE_STORE==='kv'&&!markWrite){
            const route=new URL('https://archive.internal/dispatch');route.searchParams.set('target',applicationRequest.url);response=await archiveStub(env).fetch(new Request(route,trusted(applicationRequest,account)));
 -        } else response=await application.fetch(trusted(applicationRequest,account),{...env,DB:householdDatabase(env.DB,account.id)},ctx);
 +        } else {
@@ -1074,6 +1088,40 @@ index 0000000..1208193
 +  assert.equal(ctx.catalogError,true);
 +  assert.equal(nodes.get('#retryCatalog').hidden,false);
 +});
+diff --git a/perde-daily/tests/sync-budget.test.mjs b/perde-daily/tests/sync-budget.test.mjs
+index 97349c4..c1e0d92 100644
+--- a/perde-daily/tests/sync-budget.test.mjs
++++ b/perde-daily/tests/sync-budget.test.mjs
+@@ -1,7 +1,7 @@
+ import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs/promises';import vm from 'node:vm';
+ const source=await fs.readFile(new URL('../public/app.js',import.meta.url),'utf8');
+ function declaration(name){const start=source.indexOf('function '+name+'(');assert.ok(start>=0);const body=source.indexOf('{',start);let depth=0,quote='',escaped=false;for(let i=body;i<source.length;i++){const c=source[i];if(quote){if(escaped)escaped=false;else if(c==='\\')escaped=true;else if(c===quote)quote='';continue}if(c==='"'||c==="'"||c==='`'){quote=c;continue}if(c==='{')depth++;if(c==='}'&&--depth===0)return (source.slice(start-6,start)==='async '?'async ':'')+source.slice(start,i+1);}throw Error('Unclosed '+name)}
+-function fixture(){const values=new Map(),timers=new Map(),calls=[];let timerId=0;const ctx=vm.createContext({watched:{},hiddenItems:{},wishlist:{},baseline:{watched:{},hidden:{},wishlist:{}},pendingOps:[],syncReady:true,syncBusy:false,syncUser:{id:'test-user'},syncTimer:null,libraryStatsRequest:0,structuredClone,window:{},responseCache:{clear(){}},perdeUpdateCountsAfterMarks(){},syncMessage(){},loadLibraryStats(){},localStorage:{getItem:k=>values.get(k)||null,setItem:(k,v)=>values.set(k,v),removeItem:k=>values.delete(k)},setTimeout:fn=>{timers.set(++timerId,fn);return timerId},clearTimeout:id=>timers.delete(id),checkedFetch:async(url,options)=>{calls.push(JSON.parse(options.body));return{ok:true}}});
++function fixture(){const values=new Map(),timers=new Map(),calls=[];let timerId=0;const ctx=vm.createContext({watched:{},hiddenItems:{},wishlist:{},baseline:{watched:{},hidden:{},wishlist:{}},pendingOps:[],syncReady:true,syncBusy:false,syncUser:{id:'test-user'},syncTimer:null,syncRetryDelay:1000,libraryStatsRequest:0,structuredClone,AbortSignal,window:{},responseCache:{clear(){}},perdeUpdateCountsAfterMarks(){},syncMessage(){},loadLibraryStats(){},localStorage:{getItem:k=>values.get(k)||null,setItem:(k,v)=>values.set(k,v),removeItem:k=>values.delete(k)},setTimeout:fn=>{timers.set(++timerId,fn);return timerId},clearTimeout:id=>timers.delete(id),checkedFetch:async(url,options)=>{calls.push(JSON.parse(options.body));return{ok:true}}});
+  for(const name of ['cache','scheduleSync','flushSync','save','saveOne','queueMarkSave'])vm.runInContext(declaration(name),ctx);
+  return{ctx,values,timers,calls,mark(id){ctx.watched[id]={id};vm.runInContext('saveOne('+JSON.stringify(id)+',['+JSON.stringify('watched')+'])',ctx)}};
+ }
+@@ -11,7 +11,7 @@ test('rapid personal actions are persisted locally before being sent in bounded
+  assert.equal(f.calls.length,0);assert.equal(f.timers.size,1);
+  assert.equal(JSON.parse(f.values.get('perde-account-test-user')).pending.length,120);
+  await vm.runInContext('flushSync()',f.ctx);
+- assert.deepEqual(f.calls.map(x=>x.ops.length),[100,20]);assert.equal(f.timers.size,0);
++ assert.deepEqual(f.calls.map(x=>x.ops.length),[40,40,40]);assert.equal(f.timers.size,0);
+  assert.equal(JSON.parse(f.values.get('perde-account-test-user')).pending.length,0);
+ });
+ 
+@@ -19,6 +19,11 @@ test('a failed upload keeps the durable local queue for retry',async()=>{
+  const f=fixture();f.ctx.checkedFetch=async()=>{throw Error('offline')};f.mark('tv-1');
+  await vm.runInContext('flushSync()',f.ctx);
+  assert.equal(f.ctx.pendingOps.length,1);assert.equal(JSON.parse(f.values.get('perde-account-test-user')).pending[0].item.id,'tv-1');
++ assert.equal(f.timers.size,1);
++ f.ctx.checkedFetch=async()=>({ok:true});
++ const [timer,retry]=f.timers.entries().next().value;f.timers.delete(timer);retry();
++ await new Promise(resolve=>setImmediate(resolve));
++ assert.equal(f.ctx.pendingOps.length,0);assert.equal(f.ctx.syncRetryDelay,1000);
+ });
+ 
+ test('large full-archive caches are replaced only after the pending queue was stored',()=>{
 diff --git a/perde-daily/tests/test_daily_chronology_index.py b/perde-daily/tests/test_daily_chronology_index.py
 new file mode 100644
 index 0000000..6005e9f
