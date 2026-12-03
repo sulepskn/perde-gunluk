@@ -1,5 +1,5 @@
 diff --git a/perde-daily/public/app.js b/perde-daily/public/app.js
-index 97bc395..f3107eb 100644
+index 97bc395..15f31b2 100644
 --- a/perde-daily/public/app.js
 +++ b/perde-daily/public/app.js
 @@ -1,6 +1,27 @@
@@ -48,7 +48,7 @@ index 97bc395..f3107eb 100644
  function normalize(x,type){let gs=x.genre_ids||[];titleFacts.remember(type+'-'+x.id,x);platforms.remember(type+'-'+x.id,x.watch_availability);return{id:type+'-'+x.id,tmdb:x.id,sourceURL:/^https:\/\/www\.(hbomax\.com\/tr\/(tr|en)\/(movie|show)\/[a-f0-9-]+|justwatch\.com\/tr\/[^\s]+)$/.test(x.source_url||'')?x.source_url:'',supplemental:Boolean(x.supplemental),type,inCatalog:Boolean(x.in_catalog),adult:Boolean(x.adult),needsDetail:Boolean(x.needs_detail),runtime:x.runtime??x.episode_run_time?.[0]??null,seasons:x.number_of_seasons??null,episodes:x.number_of_episodes??null,factsLoaded:type==='movie'?Object.hasOwn(x,'runtime'):Object.hasOwn(x,'number_of_seasons')||Object.hasOwn(x,'number_of_episodes'),title:x.title||x.name,original:x.original_title||x.original_name,year:Number((x.release_date||x.first_air_date||'').slice(0,4)),rating:x.vote_average,votes:x.vote_count??null,popularity:x.popularity||0,taste:window.PerdeTaste?.metadata(x),genres:gs,country:x.origin_country?.[0]||'',countries:x.origin_country||[],productionCountries:(x.production_countries||[]).map(c=>c.iso_3166_1),originalLanguage:x.original_language||'',imdbUnmatched:Boolean(x.imdb_sort_unmatched),imdbRating:x.imdb_rating??null,imdbVotes:x.imdb_votes??null,imdbSnapshot:x.imdb_snapshot||'',watchAvailability:x.watch_availability||null,imdb:x.imdb_id||x.external_ids?.imdb_id||'',releaseDate:x.release_date||x.first_air_date||'',overview:x.overview,poster:x.poster_path}}
  function readYearRange(){
   const from=$('#yearFrom'),to=$('#yearTo');
-@@ -144,11 +165,62 @@ async function refreshRecommended(append=false){
+@@ -144,11 +165,66 @@ async function refreshRecommended(append=false){
   }catch(e){if(n!==request)return;catalogError=true;$('#retryCatalog').hidden=false;$('#filterstatus').textContent=e.name==='AbortError'?'Öneriler zamanında alınamadı. Yeniden deneyebilirsin.':e.message;if(!items.length)$('#grid').innerHTML='<div class="empty">Öneriler yüklenemedi. Yeniden dene.</div>'}finally{clearTimeout(timeout);if(n===request){catalogBusy=false;$('#load').hidden=!hasMore||catalogError;$('#load').textContent='Aşağı kaydırdıkça diğer öneriler yüklenir.'}}
  }
  async function countries(){const codes='AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW'.split(' ');let rows=codes.map(c=>({iso_3166_1:c}));try{rows=await api('configuration/countries')}catch{}const display=new Intl.DisplayNames(['tr'],{type:'region'});let selectedCountry=$('#country').value;try{selectedCountry=JSON.parse(localStorage.getItem('perde-preferences')||'{}').country||selectedCountry}catch{}$('#country').innerHTML='<option value="">Bütün ülkeler</option>'+rows.map(c=>({id:c.iso_3166_1,name:display.of(c.iso_3166_1)||c.native_name||c.english_name})).sort((a,b)=>a.name.localeCompare(b.name,'tr')).map(c=>`<option value="${esc(c.id)}">${esc(c.name)}</option>`).join('');$('#country').value=selectedCountry}
@@ -87,7 +87,11 @@ index 97bc395..f3107eb 100644
 +  if(error.code==='invalid_cursor'&&page===1&&params.perde_saved_cursor){
 +   if(key)savedChronology(key,'');
 +   delete params.perde_saved_cursor;
-+  }else if(![502,503,504].includes(error.status))throw error;
++  }else{
++   if(![502,503,504].includes(error.status))throw error;
++   await new Promise(resolve=>setTimeout(resolve,350));
++   if(signal?.aborted)throw signal.reason;
++  }
 +  d=await api('discover/'+type,params,signal);
 + }
 + if(generation===request){
@@ -113,7 +117,7 @@ index 97bc395..f3107eb 100644
   if(!usingFull()||tab!=='all'||$('#search').value.trim())fastFiltered=false;
   if(tab==='all'&&$('#searchMode').value==='person'&&$('#search').value.trim())return refreshPerson(append);
   $('#people').innerHTML='';
-@@ -157,29 +229,50 @@ async function refresh(append=false){
+@@ -157,29 +233,50 @@ async function refresh(append=false){
   if(!['old','new'].includes($('#sort').value)&&(usingFull()||platforms.active())&&tab==='all'&&!$('#search').value.trim())return refreshFull(append);
   if(append&&(catalogBusy||!hasMore||catalogError||!token||tab!=='all'))return;
   const n=++request,f=currentFilters();
@@ -170,11 +174,11 @@ index 97bc395..f3107eb 100644
 -$('#grid').onclick=e=>{const w=e.target.closest('[data-watch]'),d=e.target.closest('[data-detail]'),h=e.target.closest('[data-conceal]'),wish=e.target.closest('[data-wish]');let id=w?.dataset.watch||d?.dataset.detail||h?.dataset.conceal||wish?.dataset.wish,x=items.find(x=>x.id===id)||watched[id]||hiddenItems[id]||wishlist[id];if(!x)return;if((w||h||wish)&&window.PerdeBatchSelection?.busy())return;if((w||h||wish)&&!syncReady){$('#config').showModal();return}if(wish){if(wishlist[id])delete wishlist[id];else wishlist[id]=x;saveOne(id,['wishlist']);render();return}if(h){if(hiddenItems[id])delete hiddenItems[id];else hiddenItems[id]=x;saveOne(id,['hidden']);render();return}if(w){if(watched[id])delete watched[id];else{watched[id]=x;delete wishlist[id]}saveOne(id,['watched','wishlist']);render()}else{showTitleDetails(x)}};
 -for(const id of ['genre','country','year','sort','minVotes','originalLanguage','countryMode'])$('#'+id).onchange=()=>{if($('#sort').value==='imdb')$('#catalogSource').value='full';if(usingFull()&&!['popular','title','imdb'].includes($('#sort').value))$('#catalogSource').value='discover';refresh()};$('#deepScan').onchange=()=>refresh();$('#hide').onchange=()=>(usingFull()||platforms.active())&&tab==='all'&&!$('#search').value.trim()?refresh():render();$('#searchSaved').onchange=()=>render();$('#searchHiddenV2').onchange=()=>refresh();let timer;$('#search').oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>refresh(),400)};document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{if(tab===b.dataset.tab)return;tab=b.dataset.tab;document.querySelectorAll('[data-tab]').forEach(el=>{el.classList.toggle('active',el.dataset.tab===tab);el.setAttribute('aria-pressed',String(el.dataset.tab===tab))});refresh()});$('#reset').onclick=()=>{platforms.clear(false);for(const id of ['type','genre','country','year','yearFrom','yearTo','search','originalLanguage'])$('#'+id).value='';$('#yearTo').setCustomValidity('');$('#minVotes').value='0';$('#countryMode').value='exclusive';$('#searchMode').value='title';for(const id of ['adult','hide','searchSaved','searchHiddenV2']){const input=$('#'+id);input.checked=input.defaultChecked}selectedPerson=null;personQuery='';updateGenreOptions();refresh()};$('#settings').onclick=()=>$('#config').showModal();$('#connect').onclick=()=>{token='server';$('#config').close();tab='all';refresh()};$('#retryCatalog').onclick=async()=>{const button=$('#retryCatalog');if(button.disabled||catalogBusy)return;button.disabled=true;catalogError=false;button.hidden=true;try{if(!syncReady)await initSync();if(syncReady||usingFull())await refresh(items.length>0)}finally{button.disabled=false}};
 +$('#grid').onclick=e=>{const w=e.target.closest('[data-watch]'),d=e.target.closest('[data-detail]'),h=e.target.closest('[data-conceal]'),wish=e.target.closest('[data-wish]');let id=w?.dataset.watch||d?.dataset.detail||h?.dataset.conceal||wish?.dataset.wish,x=items.find(x=>x.id===id)||watched[id]||hiddenItems[id]||wishlist[id];if(!x)return;if((w||h||wish)&&window.PerdeBatchSelection?.busy())return;if(h&&!hiddenItems[id]){void window.PerdeBatchSelection?.hide(id);return}if((w||h||wish)&&!syncReady){$('#config').showModal();return}if(wish){if(wishlist[id])delete wishlist[id];else wishlist[id]=x;saveOne(id,['wishlist']);render();return}if(h){dismissedHidden.delete(id);if(hiddenItems[id])delete hiddenItems[id];else hiddenItems[id]=x;saveOne(id,['hidden']);render();return}if(w){if(watched[id])delete watched[id];else{watched[id]=x;delete wishlist[id]}saveOne(id,['watched','wishlist']);render()}else{showTitleDetails(x)}};
-+for(const id of ['genre','country','year','sort','minVotes','originalLanguage','countryMode'])$('#'+id).onchange=()=>{if($('#sort').value==='imdb')$('#catalogSource').value='full';if(usingFull()&&!['popular','title','imdb'].includes($('#sort').value))$('#catalogSource').value='discover';refresh()};$('#deepScan').onchange=()=>refresh();$('#hide').onchange=()=>(usingFull()||platforms.active())&&tab==='all'&&!$('#search').value.trim()?refresh():render();$('#searchSaved').onchange=()=>render();$('#searchHiddenV2').onchange=()=>refresh();let timer;$('#search').oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>refresh(),400)};document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{if(tab===b.dataset.tab)return;tab=b.dataset.tab;document.querySelectorAll('[data-tab]').forEach(el=>{el.classList.toggle('active',el.dataset.tab===tab);el.setAttribute('aria-pressed',String(el.dataset.tab===tab))});refresh()});$('#reset').onclick=()=>{platforms.clear(false);for(const id of ['type','genre','country','year','yearFrom','yearTo','search','originalLanguage'])$('#'+id).value='';$('#yearTo').setCustomValidity('');$('#minVotes').value='0';$('#countryMode').value='exclusive';$('#searchMode').value='title';for(const id of ['adult','hide','searchSaved','searchHiddenV2']){const input=$('#'+id);input.checked=input.defaultChecked}selectedPerson=null;personQuery='';updateGenreOptions();refresh()};$('#settings').onclick=()=>$('#config').showModal();$('#connect').onclick=()=>{token='server';$('#config').close();tab='all';refresh()};$('#retryCatalog').onclick=async()=>{const button=$('#retryCatalog');if(button.disabled||catalogBusy)return;button.disabled=true;catalogError=false;button.hidden=true;try{if(!syncReady)void initSync();await refresh(items.length>0||hasMore)}finally{button.disabled=false}};
++for(const id of ['genre','country','year','sort','minVotes','originalLanguage','countryMode'])$('#'+id).onchange=()=>{if($('#sort').value==='imdb')$('#catalogSource').value='full';if(usingFull()&&!['popular','title','imdb'].includes($('#sort').value))$('#catalogSource').value='discover';refresh()};$('#deepScan').onchange=()=>refresh();$('#hide').onchange=()=>(usingFull()||platforms.active())&&tab==='all'&&!$('#search').value.trim()?refresh():render();$('#searchSaved').onchange=()=>render();$('#searchHiddenV2').onchange=()=>refresh();let timer;$('#search').oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>refresh(),400)};document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{if(tab===b.dataset.tab)return;tab=b.dataset.tab;document.querySelectorAll('[data-tab]').forEach(el=>{el.classList.toggle('active',el.dataset.tab===tab);el.setAttribute('aria-pressed',String(el.dataset.tab===tab))});refresh()});$('#reset').onclick=()=>{platforms.clear(false);for(const id of ['type','genre','country','year','yearFrom','yearTo','search','originalLanguage'])$('#'+id).value='';$('#yearTo').setCustomValidity('');$('#minVotes').value='0';$('#countryMode').value='exclusive';$('#searchMode').value='title';for(const id of ['adult','hide','searchSaved','searchHiddenV2']){const input=$('#'+id);input.checked=input.defaultChecked}selectedPerson=null;personQuery='';updateGenreOptions();refresh()};$('#settings').onclick=()=>$('#config').showModal();$('#connect').onclick=()=>{token='server';$('#config').close();tab='all';refresh()};$('#retryCatalog').onclick=async()=>{const button=$('#retryCatalog');if(button.disabled||catalogBusy)return;button.disabled=true;catalogError=false;button.hidden=true;try{if(!syncReady)void initSync();await refresh(hasMore)}finally{button.disabled=false}};
  $('#export').onclick=async()=>{try{if(!syncReady)throw Error('Hesap bağlantısı gerekli.');await flushSync();if(pendingOps.length)throw Error('Kaydedilmemiş işlemler var. Eşitleme tamamlanınca tekrar dene.');const r=await fetch('/api/backup',{cache:'no-store'});if(!r.ok)throw Error('Tam yedek alınamadı.');const d=await r.json();d.watched=watched;d.hidden=hiddenItems;d.wishlist=wishlist;d.preferences={};for(const k of ['perde-preferences','perde-platform-preferences']){const v=localStorage.getItem(k);if(v)d.preferences[k]=JSON.parse(v)}const u=URL.createObjectURL(new Blob([JSON.stringify(d,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=u;a.download='perde-tam-yedek.json';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);$('#backupstatus').textContent='Listeler, kişisel puanlar ve tercihler yedeklendi.'}catch(e){$('#backupstatus').textContent=e.message}};$('#import').onclick=()=>$('#file').click();$('#file').onchange=async e=>{try{if(!syncReady)throw Error();const f=e.target.files[0];if(!f)return;if(f.size>50000000)throw Error();const d=JSON.parse(await f.text());if(![1,2,3,4].includes(d.version)||!d.watched||Array.isArray(d.watched)||typeof d.watched!=='object')throw Error();if(d.hidden&&(typeof d.hidden!=='object'||Array.isArray(d.hidden)))throw Error();for(const [k,x]of Object.entries({...d.watched,...(d.hidden||{}),...(d.wishlist||{})})){if(!x||x.id!==k||! /^(demo-\d+|movie-\d+|tv-\d+)$/.test(k)||typeof x.title!=='string'||!Array.isArray(x.genres)||!['movie','tv'].includes(x.type)||typeof x.year!=='number'||(x.rating!=null&&typeof x.rating!=='number')||(x.poster!=null&&!/^\/[a-zA-Z0-9._-]+$/.test(x.poster)))throw Error();x.color='#496355'}if(d.wishlist&&(typeof d.wishlist!=='object'||Array.isArray(d.wishlist)))throw Error();if(d.version===4){if(!Array.isArray(d.personalRatings)||d.personalRatings.some(r=>!Number.isInteger(r.rating)||r.rating<1||r.rating>10||!r.item||!/^(movie|tv)-\d+$/.test(r.item.id)||typeof r.item.title!=='string'||!Array.isArray(r.item.genres)))throw Error();for(const r of d.personalRatings){if(!syncReady)throw Error();const response=await fetch('/api/personal-ratings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({userId:syncUser.id,...r})});if(!response.ok)throw Error('Puan aktarımı tamamlanamadı; yedeği tekrar yükleyebilirsin.')}for(const k of ['perde-preferences','perde-platform-preferences'])if(d.preferences?.[k]&&typeof d.preferences[k]==='object')localStorage.setItem(k,JSON.stringify(d.preferences[k]));}wishlist={...wishlist,...(d.wishlist||{})};watched={...watched,...d.watched};hiddenItems={...hiddenItems,...(d.hidden||{})};save();render();$('#backupstatus').textContent='Yedek başarıyla birleştirildi. Puan ve tercihleri görmek için sayfayı yenile.'}catch{$('#backupstatus').textContent='Yedek okunamadı. Geçerli bir Perde JSON yedeği seç.'}e.target.value=''};legacy={watched:{...watched},hidden:{...hiddenItems}};watched={};hiddenItems={};render();queueMicrotask(async()=>{updateGenreOptions();void countries();void refresh();await initSync()});
  
  document.querySelectorAll('[data-type]').forEach(b=>b.onclick=()=>{$('#type').value=b.dataset.type;updateGenreOptions();refresh()});
-@@ -253,24 +346,25 @@ async function saveMarksMirror(user,revision,data){
+@@ -253,24 +350,25 @@ async function saveMarksMirror(user,revision,data){
    if(db)db.transaction('accounts','readwrite').objectStore('accounts').put({format:2,revision,data},user);
   }catch{}
  }
@@ -208,7 +212,7 @@ index 97bc395..f3107eb 100644
   if(!catalogError&&hasMore&&!items.some(x=>!hiddenItems[x.id]&&(!$('#hide').checked||!watched[x.id]))){
    $('#grid').innerHTML='<div class="empty">Filtrene uyan sonuçlar aranıyor…</div>';
    const generation=request;
-@@ -308,14 +402,52 @@ $('#searchEverywhere').onclick=()=>{platforms.clear(false);for(const id of ['typ
+@@ -308,14 +406,52 @@ $('#searchEverywhere').onclick=()=>{platforms.clear(false);for(const id of ['typ
  async function refreshSearch(append=false){
   if(append&&(catalogBusy||!hasMore||catalogError))return;
   if(!append)searchAbort?.abort();searchAbort=new AbortController();const signal=searchAbort.signal,n=++request,f=currentFilters();
@@ -269,7 +273,7 @@ index 97bc395..f3107eb 100644
  }
  
  document.querySelectorAll('[data-searchmode]').forEach(b=>b.onclick=()=>{$('#searchMode').value=b.dataset.searchmode;selectedPerson=null;personQuery='';rememberPreferences();refresh()});
-@@ -349,7 +481,7 @@ async function readCountBatch(params,signal){
+@@ -349,7 +485,7 @@ async function readCountBatch(params,signal){
  }
  
  // Reversible personal marks; this never changes catalogue records.
@@ -278,7 +282,7 @@ index 97bc395..f3107eb 100644
  let preferenceTimer=null,preferencesLoaded=false;
  function accountPreferences(){const data={};for(const k of ['perde-preferences','perde-platform-preferences']){try{const d=localStorage.getItem(k);if(d)data[k]=JSON.parse(d)}catch{}}return data}
  let lastSavedPreferences=null,preferencesSaving=false;
-@@ -450,52 +582,71 @@ async function loadAccountPreferences(){if(!syncReady){setTimeout(loadAccountPre
+@@ -450,52 +586,71 @@ async function loadAccountPreferences(){if(!syncReady){setTimeout(loadAccountPre
    undoButton.hidden=!lastAction?.ops.length;
   }
   function reset(){selected.clear();paint()}
@@ -375,7 +379,7 @@ index 97bc395..f3107eb 100644
    }
   }
   async function undo(action){
-@@ -511,7 +662,7 @@ async function loadAccountPreferences(){if(!syncReady){setTimeout(loadAccountPre
+@@ -511,7 +666,7 @@ async function loadAccountPreferences(){if(!syncReady){setTimeout(loadAccountPre
      if(!Array.isArray(result.changed))throw Error('Sunucu geri almayı doğrulamadı.');
      const ids=new Set(result.changed.map(row=>row.item_id));
      const maps=markMaps();
@@ -384,7 +388,7 @@ index 97bc395..f3107eb 100644
      processed+=batch.length;
     }
     status.textContent=undone+' kayıt geri alındı. '+(action.ops.length-undone)+' kayıt daha sonra değiştiği için korundu.';
-@@ -554,7 +705,7 @@ async function loadAccountPreferences(){if(!syncReady){setTimeout(loadAccountPre
+@@ -554,7 +709,7 @@ async function loadAccountPreferences(){if(!syncReady){setTimeout(loadAccountPre
    void apply(action);
   });
   new MutationObserver(paint).observe(grid,{childList:true});
@@ -393,7 +397,7 @@ index 97bc395..f3107eb 100644
   const catalogueNotice=document.createElement('p');
   catalogueNotice.setAttribute('role','status');
   catalogueNotice.textContent='Katalog sunucusuna ulaşılamıyor. Son doğrulanan sonuçlar gösteriliyor.';
-@@ -629,3 +780,36 @@ function perdeFeedbackForm(container,itemId){
+@@ -629,3 +784,36 @@ function perdeFeedbackForm(container,itemId){
    }
   });
  })();
@@ -846,7 +850,7 @@ index 383a934..f73eab5 100644
    return Response.json(data, {headers: {'Cache-Control': 'private,no-store'}});
  }
 diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
-index e0ef66e..e7cf6fc 100644
+index e0ef66e..8e88863 100644
 --- a/perde-daily/src/worker.mjs
 +++ b/perde-daily/src/worker.mjs
 @@ -1,5 +1,6 @@
@@ -862,7 +866,7 @@ index e0ef66e..e7cf6fc 100644
  const redirect=location=>new Response(null,{status:303,headers:{Location:location,'Cache-Control':'no-store'}});
  const ownerId='perde-owner';
 -const UI_BUILD='2026-12-02-metadata-audit-v5';
-+const UI_BUILD='2026-12-03-archive-memory-v26';
++const UI_BUILD='2026-12-03-catalogue-retry-v27';
  async function backup(env,account) {
    if(['durable','d1','kv'].includes(env.PERDE_STORE)&&env.ARCHIVE_STORE)return archiveStub(env).fetch('https://archive.internal/backup?user='+encodeURIComponent(account.id));
    const [marks,ratings,preferences]=await Promise.all([
@@ -1028,7 +1032,7 @@ index 0000000..acfa511
 + assert.deepEqual(pages,[12,1,1,1,1,1]);
 +});
 diff --git a/perde-daily/tests/empty-page-continuation.test.mjs b/perde-daily/tests/empty-page-continuation.test.mjs
-index 5dd8942..57e858c 100644
+index 5dd8942..03a463c 100644
 --- a/perde-daily/tests/empty-page-continuation.test.mjs
 +++ b/perde-daily/tests/empty-page-continuation.test.mjs
 @@ -6,19 +6,28 @@ import vm from 'node:vm';
@@ -1046,9 +1050,10 @@ index 5dd8942..57e858c 100644
    ];
    const received = [];
 -  const context = vm.createContext({types: ['tv'], f: {}, nextPages: {tv: 1}, perdeSourceCursors: {tv: null},
+-    window: {PerdeFeatures: {duration: () => ({})}}, signal: undefined,
 +  let transientFailure=true;
 +  const context = vm.createContext({request:1, nextPages: {tv: 1}, perdeSourceCursors: {tv: null},
-     window: {PerdeFeatures: {duration: () => ({})}}, signal: undefined,
++    window: {PerdeFeatures: {duration: () => ({})}}, signal: undefined, setTimeout:callback=>queueMicrotask(callback),
      $: () => ({checked: false}), filtersApi: {params: () => ({})}, normalize: row => row,
 -    api: async (path, params) => {received.push(params); return responses.shift();}});
 -  const run = () => vm.runInContext('(async()=>{' + app.slice(start, end) + ';return arrays})()', context);
