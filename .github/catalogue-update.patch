@@ -850,7 +850,7 @@ index 383a934..f73eab5 100644
    return Response.json(data, {headers: {'Cache-Control': 'private,no-store'}});
  }
 diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
-index e0ef66e..8e88863 100644
+index e0ef66e..4bee742 100644
 --- a/perde-daily/src/worker.mjs
 +++ b/perde-daily/src/worker.mjs
 @@ -1,5 +1,6 @@
@@ -866,7 +866,7 @@ index e0ef66e..8e88863 100644
  const redirect=location=>new Response(null,{status:303,headers:{Location:location,'Cache-Control':'no-store'}});
  const ownerId='perde-owner';
 -const UI_BUILD='2026-12-02-metadata-audit-v5';
-+const UI_BUILD='2026-12-03-catalogue-retry-v27';
++const UI_BUILD='2026-12-03-chronology-resume-v28';
  async function backup(env,account) {
    if(['durable','d1','kv'].includes(env.PERDE_STORE)&&env.ARCHIVE_STORE)return archiveStub(env).fetch('https://archive.internal/backup?user='+encodeURIComponent(account.id));
    const [marks,ratings,preferences]=await Promise.all([
@@ -950,10 +950,10 @@ index 7ed72a4..e873810 100644
    try {
 diff --git a/perde-daily/tests/chronology-batches.test.mjs b/perde-daily/tests/chronology-batches.test.mjs
 new file mode 100644
-index 0000000..acfa511
+index 0000000..a0b0fe2
 --- /dev/null
 +++ b/perde-daily/tests/chronology-batches.test.mjs
-@@ -0,0 +1,77 @@
+@@ -0,0 +1,79 @@
 +import test from 'node:test';
 +import assert from 'node:assert/strict';
 +import fs from 'node:fs';
@@ -984,12 +984,12 @@ index 0000000..acfa511
 + const data=await response.json();
 + assert.equal(response.status,200);
 + assert.deepEqual(data.results,[]);
-+ assert.deepEqual(visited,[1,2,3,4,5]);
++ assert.deepEqual(visited,[1,2,3,4,5,6,7]);
 + assert.equal(JSON.parse(data.perde_cursor).page,4);
 + assert.equal(data.perde_has_more,true);
 +});
 +
-+test('saved initial position is reused only for the same account, day and mark revision',async()=>{
++test('saved initial position is reused unless a title may have become visible',async()=>{
 + const source=fs.readFileSync(new URL('../vendor/application.mjs',import.meta.url),'utf8');
 + const code=source.slice(source.indexOf('async function chronological('),source.indexOf('// perde-cloudflare/src/static-index.mjs'));
 + const pages=[];
@@ -1006,11 +1006,12 @@ index 0000000..acfa511
 + });
 + const cursor={version:1,signature:'sort_by=primary_release_date.asc|null|null|null|null',page:12,bound:null,total:20,
 +  done:false,revision:41,day:new Date().toISOString().slice(0,10),account:'owner'};
-+ async function check(revision,account,position){
++ async function check(revision,account,position,restored=false){
 +  const params=new URLSearchParams({path:'discover/movie',sort_by:'primary_release_date.asc',perde_save_position:'1',
 +   perde_saved_cursor:JSON.stringify(position)});
 +  const response=await run(new Request('https://test.invalid/api/catalog?'+params,{headers:{'oai-authenticated-user-id':account}}),{
-+   TMDB_API_KEY:'stub',DB:{prepare:()=>({bind:()=>({first:()=>{
++   TMDB_API_KEY:'stub',DB:{prepare:sql=>({bind:()=>({first:()=>{
++    if(sql.includes('AS restored'))return restored?{restored:1}:null;
 +    if(revision===null)throw Error('revision unavailable');
 +    return {revision};
 +   },all:()=>({results:[]})})})}
@@ -1029,7 +1030,8 @@ index 0000000..acfa511
 + assert.equal(finished.perde_has_more,false);
 + assert.ok(finished.perde_terminal_checkpoint);
 + await check(42,'owner',{...cursor,done:true});
-+ assert.deepEqual(pages,[12,1,1,1,1,1]);
++ await check(42,'owner',{...cursor,done:true},true);
++ assert.deepEqual(pages,[12,12,1,1,1,1]);
 +});
 diff --git a/perde-daily/tests/empty-page-continuation.test.mjs b/perde-daily/tests/empty-page-continuation.test.mjs
 index 5dd8942..03a463c 100644
@@ -1207,7 +1209,7 @@ index 0000000..6005e9f
 +        self.assertEqual(later['through'],'1890-01-02')
 +        self.assertEqual([row['id'] for row in later['rows']],[1,2])
 diff --git a/perde-daily/vendor/application.mjs b/perde-daily/vendor/application.mjs
-index 9901131..b58516f 100644
+index 9901131..5fb62c6 100644
 --- a/perde-daily/vendor/application.mjs
 +++ b/perde-daily/vendor/application.mjs
 @@ -7607,7 +7607,9 @@ async function c11(n27) {
@@ -1256,7 +1258,7 @@ index 9901131..b58516f 100644
        } catch {
        }
      }
-@@ -21884,67 +21895,106 @@ async function cachedTitles(rows, type, db) {
+@@ -21884,67 +21895,113 @@ async function cachedTitles(rows, type, db) {
  // perde-cloudflare/src/chronology.mjs
  var allowed = ["language", "include_adult", "sort_by", "vote_count.gte", "with_genres", "without_genres", "with_origin_country", "with_original_language", "primary_release_year", "first_air_date_year", "with_runtime.gte", "with_runtime.lte", "primary_release_date.gte", "primary_release_date.lte", "first_air_date.gte", "first_air_date.lte"];
  var json2 = (d15, status = 200) => Response.json(d15, { status, headers: { "Cache-Control": "private,no-store" } });
@@ -1328,22 +1330,24 @@ index 9901131..b58516f 100644
 +      try {
 +        const row=await env3.DB.prepare("SELECT MAX(updated_at) AS revision FROM marks WHERE user_id=?").bind(account).first();
 +        const revision=row?.revision||0;
-+        if(!saved||state.revision!==revision||state.day!==day||state.account!==account){
++        const sameScan=saved&&state.day===day&&state.account===account&&Number.isSafeInteger(state.revision)&&state.revision<=revision;
++        let canResume=sameScan&&state.revision===revision;
++        if(sameScan&&!canResume){
++          const restored=await env3.DB.prepare("SELECT 1 AS restored FROM marks WHERE user_id=? AND updated_at>? AND active=0 AND (kind='hidden' OR (kind='watched' AND ?=1)) LIMIT 1")
++            .bind(account,state.revision,p14.get("perde_hide_watched")==="1"?1:0).first();
++          canResume=!restored;
++        }
++        if(!canResume){
 +          state={...fresh,revision,day,account};
-         }
++        }else state.revision=revision;
 +      } catch {
 +        state=fresh;
-       }
--      const ids = raw.map((x12) => type + "-" + x12.id);
--      const marked = await env3.DB.prepare("SELECT item_id FROM marks WHERE user_id=? AND active=1 AND (kind='hidden' OR(kind='watched' AND ?=1)) AND item_id IN (SELECT value FROM json_each(?))").bind(request.headers.get("oai-authenticated-user-id"), p14.get("perde_hide_watched") === "1" ? 1 : 0, JSON.stringify(ids)).all();
--      const excluded = new Set(marked.results.map((x12) => x12.item_id));
--      collected.push(...raw.filter((x12) => !excluded.has(type + "-" + x12.id)));
-     }
--    let rows = await cachedTitles(collected, type, env3.DB);
-+    for (let round=0; round<4 && !state.done && !collected.length; round++) {
++      }
++    }
++    for (let round=0; round<3 && !state.done && !collected.length; round++) {
 +      const first=state.page;
-+      const singlePage=cursor ? round===3 : round===0;
-+      const width=singlePage ? 1 : Math.min(4,501-first);
++      const singlePage=cursor ? round===2 : round===0;
++      const width=singlePage ? 1 : Math.min(6,501-first);
 +      const batch=await Promise.allSettled(Array.from({length:width},async (_,offset)=>{
 +        const target=new URL("https://api.themoviedb.org/3/discover/"+type);
 +        target.search=params.toString();
@@ -1354,7 +1358,7 @@ index 9901131..b58516f 100644
 +        if(type==="tv")target.searchParams.set("include_null_first_air_dates","false");
 +        applyWatchDiscovery(target.searchParams,p14);
 +        const historical=year&&Number(year)<new Date().getUTCFullYear()-1;
-+        const response=await tmdbFetch(target,historical?{maxAge:21600}:undefined);
++        const response=await tmdbFetch(target,{maxAge:historical?21600:600});
 +        if(!response.ok)throw Error("catalog_unavailable");
 +        const data=await response.json();
 +        if(!Array.isArray(data.results)||!Number.isFinite(data.total_results)||!Number.isFinite(data.total_pages))throw Error("invalid_upstream");
@@ -1374,7 +1378,7 @@ index 9901131..b58516f 100644
 +          state.bound=boundary;
 +          state.page=1;
 +          break;
-+        }
+         }
 +        if(!raw.length||page>=data.total_pages){state.done=true;break;}
 +        state.page++;
 +      }
@@ -1387,8 +1391,13 @@ index 9901131..b58516f 100644
 +      if(interrupted){
 +        if(!scanned)return json2({error:"catalog_unavailable"},502);
 +        break;
-+      }
-+    }
+       }
+-      const ids = raw.map((x12) => type + "-" + x12.id);
+-      const marked = await env3.DB.prepare("SELECT item_id FROM marks WHERE user_id=? AND active=1 AND (kind='hidden' OR(kind='watched' AND ?=1)) AND item_id IN (SELECT value FROM json_each(?))").bind(request.headers.get("oai-authenticated-user-id"), p14.get("perde_hide_watched") === "1" ? 1 : 0, JSON.stringify(ids)).all();
+-      const excluded = new Set(marked.results.map((x12) => x12.item_id));
+-      collected.push(...raw.filter((x12) => !excluded.has(type + "-" + x12.id)));
+     }
+-    let rows = await cachedTitles(collected, type, env3.DB);
 +    let rows = await cachedTitles(collected, type, env3.DB)
 +      .catch(()=>collected.map(row=>({...row,media_type:type})));
      if (p14.get("with_origin_country") && p14.get("country_mode") === "exclusive") {
@@ -1401,7 +1410,7 @@ index 9901131..b58516f 100644
    } catch {
      return json2({ error: "catalog_unavailable" }, 502);
    }
-@@ -22182,8 +22232,6 @@ function patchClient(source) {
+@@ -22182,8 +22239,6 @@ function patchClient(source) {
    source = source.replace("function remainingArchiveCount(){", "function remainingArchiveCount(){if(usingFull()&&libraryStats)return libraryCountBreakdown().remaining;");
    source = source.replace("syncBusy=true;try{const d=await checkedFetch('/api/marks');", "syncBusy=true;try{const revisionResponse=await fetch('/api/marks?perde_revision=1',{cache:'no-store'});if(revisionResponse.ok&&(await revisionResponse.json()).revision===personalRevision)return;const d=await checkedFetch('/api/marks');");
    source = source.replace("catch(e){syncMessage(e.message);$('#account').textContent='Hesap ba\u011Flant\u0131s\u0131 kurulamad\u0131.'}", "catch(e){syncMessage(e.message);$('#account').textContent='Hesap ba\u011Flant\u0131s\u0131 kurulamad\u0131.';$('#badge').textContent='Y\xFCklenemedi';$('#count').textContent='Ki\u015Fisel kay\u0131tlar okunamad\u0131; bu, kay\u0131tlar\u0131n\u0131n silindi\u011Fi anlam\u0131na gelmez.'}");
@@ -1410,7 +1419,7 @@ index 9901131..b58516f 100644
    const reset = "if(!append)window.PerdeFeatures?.resetPaging();";
    if (!source.includes(reset)) throw Error("paging_reset_marker_missing");
    source = source.replace(reset, "if(!append){window.PerdeFeatures?.resetPaging();perdeEmptyPages=0;perdeExactFiltered=null;perdePendingSourceTotal=null;perdeSourceCursors={movie:null,tv:null};}");
-@@ -22217,16 +22265,16 @@ render=function(preserveScroll=false){perdeOriginalRender(preserveScroll);perdeS
+@@ -22217,16 +22272,16 @@ render=function(preserveScroll=false){perdeOriginalRender(preserveScroll);perdeS
   if(catalogBusy&&!items.length){$('#grid').innerHTML='<div class="empty">Se\xE7imlerine g\xF6re yap\u0131mlar y\xFCkleniyor\u2026</div>';$('#count').textContent='Sonu\xE7lar y\xFCkleniyor\u2026';return;}
   if(!$('#search').value.trim()&&$('#sort').value!=='recommended'){
    if(usingFull()){$('#count').textContent=libraryStats?'Bu filtrede toplam: '+number(libraryCountBreakdown().total)+' \xB7 '+remainingLabel+number(libraryCountBreakdown().remaining):'Kalan say\u0131 do\u011Frulan\u0131yor\u2026';}
@@ -1431,7 +1440,7 @@ index 9901131..b58516f 100644
  };
  `;
    source = source.replace("function queueMarkSave(){", "function queueMarkSave(){perdeUpdateCountsAfterMarks();");
-@@ -22433,3 +22481,5 @@ export {
+@@ -22433,3 +22488,5 @@ export {
    attachIMDb,
    entry_default as default
  };
