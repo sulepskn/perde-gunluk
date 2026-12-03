@@ -1,5 +1,5 @@
 diff --git a/perde-daily/public/app.js b/perde-daily/public/app.js
-index 97bc395..790c1e4 100644
+index 97bc395..ecff2c9 100644
 --- a/perde-daily/public/app.js
 +++ b/perde-daily/public/app.js
 @@ -1,6 +1,26 @@
@@ -111,7 +111,7 @@ index 97bc395..790c1e4 100644
   if(!usingFull()||tab!=='all'||$('#search').value.trim())fastFiltered=false;
   if(tab==='all'&&$('#searchMode').value==='person'&&$('#search').value.trim())return refreshPerson(append);
   $('#people').innerHTML='';
-@@ -157,29 +228,43 @@ async function refresh(append=false){
+@@ -157,29 +228,50 @@ async function refresh(append=false){
   if(!['old','new'].includes($('#sort').value)&&(usingFull()||platforms.active())&&tab==='all'&&!$('#search').value.trim())return refreshFull(append);
   if(append&&(catalogBusy||!hasMore||catalogError||!token||tab!=='all'))return;
   const n=++request,f=currentFilters();
@@ -128,7 +128,14 @@ index 97bc395..790c1e4 100644
   catalogBusy=true;$('#filterstatus').textContent='Seçimlerine göre sonuçlar getiriliyor…';$('#grid').setAttribute('aria-busy','true');$('#load').hidden=false;$('#load').textContent='Yeni yapımlar yükleniyor…';
   try{
 -  const arrays=await Promise.all(types.map(async type=>{const d=await api('discover/'+type,filtersApi.params(type,{...f,...window.PerdeFeatures?.duration()},nextPages[type]),signal);return{type,page:d.page,more:d.page<Math.min(d.total_pages,500),total:d.total_results,countPending:Boolean(d.count_pending),capped:Number(d.total_pages)>500,rows:d.results.map(x=>normalize(x,type))}}));
-+  const settled=await Promise.allSettled(types.map(type=>readDiscoveryPage(type,f,signal,n)));
++  const settled=await Promise.allSettled(types.map(async type=>{
++   const batch=await readDiscoveryPage(type,f,signal,n);
++   if(!append&&types.length>1&&n===request&&!items.length&&batch.rows.length){
++    items=batch.rows;
++    render();
++   }
++   return batch;
++  }));
    if(n!==request)return;
 +  const arrays=settled.filter(entry=>entry.status==='fulfilled').map(entry=>entry.value);
 +  const failed=settled.some(entry=>entry.status==='rejected');
@@ -139,13 +146,14 @@ index 97bc395..790c1e4 100644
 +  if(catalogTotals===0&&!arrays.some(a=>a.countPending)&&active.every(t=>!pageMore[t])){confirmedEmpty=true;discoveryEligibleMarks=new Set();hasMore=false;}
    const rows=window.PerdeOrder.drain(mergeBuffers,pageMore,active,(a,b)=>window.PerdeOrder.compare(a,b,f.sort));
    hasMore=active.some(t=>pageMore[t]||mergeBuffers[t].length);
-   items=append?[...new Map([...items,...rows].map(x=>[x.id,x])).values()]:rows;
+-  items=append?[...new Map([...items,...rows].map(x=>[x.id,x])).values()]:rows;
++  items=append?[...new Map([...items,...rows].map(x=>[x.id,x])).values()]:failed&&!rows.length?items:rows;
 +  if(items.length&&!failed&&!confirmedEmpty&&discoveryCountsGeneration!==detailGeneration)offerFilteredCount(async()=>{
 +   discoveryCountsGeneration=detailGeneration;
 +   countAbort=new AbortController();
 +   const countController=countAbort,generation=detailGeneration;
 +   try{await finishDiscoveryCounts(f,countController.signal,generation);if(generation===detailGeneration)offerFilteredCount(null);}
-+   catch{if(generation===detailGeneration&&!countController.signal.aborted){discoveryCountsError=true;render(true);}}
++   catch{if(generation===detailGeneration&&!countController.signal.aborted){discoveryCountsGeneration=-1;discoveryCountsError=true;render(true);}}
 +  });
    render(append);if(items.some(x=>x.needsDetail))hydrateVisibleTitles(detailGeneration);$('#summary').textContent='TMDB kataloğu';
 -  $('#filterstatus').textContent='Filtre uygulandı · '+(f.genre?filtersApi.definition(f.genre).name+' · ':'')+(Number(f.minVotes)>0?'En az '+f.minVotes+' oy':'Oy sınırı yok')+(['old','new'].includes(f.sort)?' · Tarihi bilinen yapımlar sıralanır. Tarihi eksik olanlar genel arşivde kalır.':'')+' · İzlediklerin ve gizlediklerin gösterimden çıkarılır.';
@@ -157,22 +165,23 @@ index 97bc395..790c1e4 100644
   }catch(e){if(n===request&&e.name!=='AbortError'){$('#summary').textContent='Bağlantı sorunu';$('#filterstatus').textContent=e.message;catalogError=true;$('#retryCatalog').hidden=false;render()}}
   finally{if(n===request){catalogBusy=false;if(!hasMore&&!catalogError&&!fastCapped){countAbort?.abort();countCheckPending=false;}if(!items.length||!hasMore)render(append);$('#grid').setAttribute('aria-busy','false');$('#load').hidden=!(token&&tab==='all'&&hasMore&&!catalogError);$('#load').textContent=hasMore?'Aşağı kaydırdıkça yeni yapımlar otomatik gelir.':'Bu seçimdeki sonuçların sonuna geldin.';scrollPager?.poke()}}
  }
- $('#grid').onclick=e=>{const w=e.target.closest('[data-watch]'),d=e.target.closest('[data-detail]'),h=e.target.closest('[data-conceal]'),wish=e.target.closest('[data-wish]');let id=w?.dataset.watch||d?.dataset.detail||h?.dataset.conceal||wish?.dataset.wish,x=items.find(x=>x.id===id)||watched[id]||hiddenItems[id]||wishlist[id];if(!x)return;if((w||h||wish)&&window.PerdeBatchSelection?.busy())return;if((w||h||wish)&&!syncReady){$('#config').showModal();return}if(wish){if(wishlist[id])delete wishlist[id];else wishlist[id]=x;saveOne(id,['wishlist']);render();return}if(h){if(hiddenItems[id])delete hiddenItems[id];else hiddenItems[id]=x;saveOne(id,['hidden']);render();return}if(w){if(watched[id])delete watched[id];else{watched[id]=x;delete wishlist[id]}saveOne(id,['watched','wishlist']);render()}else{showTitleDetails(x)}};
+-$('#grid').onclick=e=>{const w=e.target.closest('[data-watch]'),d=e.target.closest('[data-detail]'),h=e.target.closest('[data-conceal]'),wish=e.target.closest('[data-wish]');let id=w?.dataset.watch||d?.dataset.detail||h?.dataset.conceal||wish?.dataset.wish,x=items.find(x=>x.id===id)||watched[id]||hiddenItems[id]||wishlist[id];if(!x)return;if((w||h||wish)&&window.PerdeBatchSelection?.busy())return;if((w||h||wish)&&!syncReady){$('#config').showModal();return}if(wish){if(wishlist[id])delete wishlist[id];else wishlist[id]=x;saveOne(id,['wishlist']);render();return}if(h){if(hiddenItems[id])delete hiddenItems[id];else hiddenItems[id]=x;saveOne(id,['hidden']);render();return}if(w){if(watched[id])delete watched[id];else{watched[id]=x;delete wishlist[id]}saveOne(id,['watched','wishlist']);render()}else{showTitleDetails(x)}};
 -for(const id of ['genre','country','year','sort','minVotes','originalLanguage','countryMode'])$('#'+id).onchange=()=>{if($('#sort').value==='imdb')$('#catalogSource').value='full';if(usingFull()&&!['popular','title','imdb'].includes($('#sort').value))$('#catalogSource').value='discover';refresh()};$('#deepScan').onchange=()=>refresh();$('#hide').onchange=()=>(usingFull()||platforms.active())&&tab==='all'&&!$('#search').value.trim()?refresh():render();$('#searchSaved').onchange=()=>render();$('#searchHiddenV2').onchange=()=>refresh();let timer;$('#search').oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>refresh(),400)};document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{if(tab===b.dataset.tab)return;tab=b.dataset.tab;document.querySelectorAll('[data-tab]').forEach(el=>{el.classList.toggle('active',el.dataset.tab===tab);el.setAttribute('aria-pressed',String(el.dataset.tab===tab))});refresh()});$('#reset').onclick=()=>{platforms.clear(false);for(const id of ['type','genre','country','year','yearFrom','yearTo','search','originalLanguage'])$('#'+id).value='';$('#yearTo').setCustomValidity('');$('#minVotes').value='0';$('#countryMode').value='exclusive';$('#searchMode').value='title';for(const id of ['adult','hide','searchSaved','searchHiddenV2']){const input=$('#'+id);input.checked=input.defaultChecked}selectedPerson=null;personQuery='';updateGenreOptions();refresh()};$('#settings').onclick=()=>$('#config').showModal();$('#connect').onclick=()=>{token='server';$('#config').close();tab='all';refresh()};$('#retryCatalog').onclick=async()=>{const button=$('#retryCatalog');if(button.disabled||catalogBusy)return;button.disabled=true;catalogError=false;button.hidden=true;try{if(!syncReady)await initSync();if(syncReady||usingFull())await refresh(items.length>0)}finally{button.disabled=false}};
++$('#grid').onclick=e=>{const w=e.target.closest('[data-watch]'),d=e.target.closest('[data-detail]'),h=e.target.closest('[data-conceal]'),wish=e.target.closest('[data-wish]');let id=w?.dataset.watch||d?.dataset.detail||h?.dataset.conceal||wish?.dataset.wish,x=items.find(x=>x.id===id)||watched[id]||hiddenItems[id]||wishlist[id];if(!x)return;if((w||h||wish)&&window.PerdeBatchSelection?.busy())return;if(h&&!hiddenItems[id]){void window.PerdeBatchSelection?.hide(id);return}if((w||h||wish)&&!syncReady){$('#config').showModal();return}if(wish){if(wishlist[id])delete wishlist[id];else wishlist[id]=x;saveOne(id,['wishlist']);render();return}if(h){if(hiddenItems[id])delete hiddenItems[id];else hiddenItems[id]=x;saveOne(id,['hidden']);render();return}if(w){if(watched[id])delete watched[id];else{watched[id]=x;delete wishlist[id]}saveOne(id,['watched','wishlist']);render()}else{showTitleDetails(x)}};
 +for(const id of ['genre','country','year','sort','minVotes','originalLanguage','countryMode'])$('#'+id).onchange=()=>{if($('#sort').value==='imdb')$('#catalogSource').value='full';if(usingFull()&&!['popular','title','imdb'].includes($('#sort').value))$('#catalogSource').value='discover';refresh()};$('#deepScan').onchange=()=>refresh();$('#hide').onchange=()=>(usingFull()||platforms.active())&&tab==='all'&&!$('#search').value.trim()?refresh():render();$('#searchSaved').onchange=()=>render();$('#searchHiddenV2').onchange=()=>refresh();let timer;$('#search').oninput=()=>{clearTimeout(timer);timer=setTimeout(()=>refresh(),400)};document.querySelectorAll('[data-tab]').forEach(b=>b.onclick=()=>{if(tab===b.dataset.tab)return;tab=b.dataset.tab;document.querySelectorAll('[data-tab]').forEach(el=>{el.classList.toggle('active',el.dataset.tab===tab);el.setAttribute('aria-pressed',String(el.dataset.tab===tab))});refresh()});$('#reset').onclick=()=>{platforms.clear(false);for(const id of ['type','genre','country','year','yearFrom','yearTo','search','originalLanguage'])$('#'+id).value='';$('#yearTo').setCustomValidity('');$('#minVotes').value='0';$('#countryMode').value='exclusive';$('#searchMode').value='title';for(const id of ['adult','hide','searchSaved','searchHiddenV2']){const input=$('#'+id);input.checked=input.defaultChecked}selectedPerson=null;personQuery='';updateGenreOptions();refresh()};$('#settings').onclick=()=>$('#config').showModal();$('#connect').onclick=()=>{token='server';$('#config').close();tab='all';refresh()};$('#retryCatalog').onclick=async()=>{const button=$('#retryCatalog');if(button.disabled||catalogBusy)return;button.disabled=true;catalogError=false;button.hidden=true;try{if(!syncReady)void initSync();await refresh(items.length>0||hasMore)}finally{button.disabled=false}};
  $('#export').onclick=async()=>{try{if(!syncReady)throw Error('Hesap bağlantısı gerekli.');await flushSync();if(pendingOps.length)throw Error('Kaydedilmemiş işlemler var. Eşitleme tamamlanınca tekrar dene.');const r=await fetch('/api/backup',{cache:'no-store'});if(!r.ok)throw Error('Tam yedek alınamadı.');const d=await r.json();d.watched=watched;d.hidden=hiddenItems;d.wishlist=wishlist;d.preferences={};for(const k of ['perde-preferences','perde-platform-preferences']){const v=localStorage.getItem(k);if(v)d.preferences[k]=JSON.parse(v)}const u=URL.createObjectURL(new Blob([JSON.stringify(d,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=u;a.download='perde-tam-yedek.json';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);$('#backupstatus').textContent='Listeler, kişisel puanlar ve tercihler yedeklendi.'}catch(e){$('#backupstatus').textContent=e.message}};$('#import').onclick=()=>$('#file').click();$('#file').onchange=async e=>{try{if(!syncReady)throw Error();const f=e.target.files[0];if(!f)return;if(f.size>50000000)throw Error();const d=JSON.parse(await f.text());if(![1,2,3,4].includes(d.version)||!d.watched||Array.isArray(d.watched)||typeof d.watched!=='object')throw Error();if(d.hidden&&(typeof d.hidden!=='object'||Array.isArray(d.hidden)))throw Error();for(const [k,x]of Object.entries({...d.watched,...(d.hidden||{}),...(d.wishlist||{})})){if(!x||x.id!==k||! /^(demo-\d+|movie-\d+|tv-\d+)$/.test(k)||typeof x.title!=='string'||!Array.isArray(x.genres)||!['movie','tv'].includes(x.type)||typeof x.year!=='number'||(x.rating!=null&&typeof x.rating!=='number')||(x.poster!=null&&!/^\/[a-zA-Z0-9._-]+$/.test(x.poster)))throw Error();x.color='#496355'}if(d.wishlist&&(typeof d.wishlist!=='object'||Array.isArray(d.wishlist)))throw Error();if(d.version===4){if(!Array.isArray(d.personalRatings)||d.personalRatings.some(r=>!Number.isInteger(r.rating)||r.rating<1||r.rating>10||!r.item||!/^(movie|tv)-\d+$/.test(r.item.id)||typeof r.item.title!=='string'||!Array.isArray(r.item.genres)))throw Error();for(const r of d.personalRatings){if(!syncReady)throw Error();const response=await fetch('/api/personal-ratings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({userId:syncUser.id,...r})});if(!response.ok)throw Error('Puan aktarımı tamamlanamadı; yedeği tekrar yükleyebilirsin.')}for(const k of ['perde-preferences','perde-platform-preferences'])if(d.preferences?.[k]&&typeof d.preferences[k]==='object')localStorage.setItem(k,JSON.stringify(d.preferences[k]));}wishlist={...wishlist,...(d.wishlist||{})};watched={...watched,...d.watched};hiddenItems={...hiddenItems,...(d.hidden||{})};save();render();$('#backupstatus').textContent='Yedek başarıyla birleştirildi. Puan ve tercihleri görmek için sayfayı yenile.'}catch{$('#backupstatus').textContent='Yedek okunamadı. Geçerli bir Perde JSON yedeği seç.'}e.target.value=''};legacy={watched:{...watched},hidden:{...hiddenItems}};watched={};hiddenItems={};render();queueMicrotask(async()=>{updateGenreOptions();void countries();void refresh();await initSync()});
  
  document.querySelectorAll('[data-type]').forEach(b=>b.onclick=()=>{$('#type').value=b.dataset.type;updateGenreOptions();refresh()});
-@@ -270,7 +355,7 @@ window.addEventListener('focus',pullSync);window.addEventListener('online',()=>s
+@@ -270,7 +362,7 @@ window.addEventListener('focus',pullSync);window.addEventListener('online',()=>s
  scrollPager=window.PerdeAutoScroll.createAutoPager({canLoad:()=>visibleLimit<visibleTotal||Boolean(token&&tab==='all'&&hasMore&&!catalogBusy&&!catalogError&&window.PerdeFeatures?.canAutoPage()!==false),isNear:()=>$('#scroll-sentinel').getBoundingClientRect().top<window.innerHeight+900,load:()=>{if(visibleLimit<visibleTotal){visibleLimit+=60;render(true)}else return refresh(true)}});
  const scrollObserver=new IntersectionObserver(()=>scrollPager.poke(),{rootMargin:'900px 0px'});scrollObserver.observe($('#scroll-sentinel'));window.addEventListener('scroll',()=>scrollPager.poke(),{passive:true});window.addEventListener('resize',()=>scrollPager.poke());
  
 -async function refreshFull(append=false){if(append&&(catalogBusy||!hasMore||catalogError))return;if(!append)fullAbort?.abort();fullAbort=new AbortController();const signal=fullAbort.signal;const n=++request;if(!append){confirmedEmpty=false;archiveCountsCompleteGeneration=-1;archiveBaseTotal=0;archiveEligibleMarks=new Set();fastCandidateTotal=0;countCheckPending=false;archiveScanned=0;archiveFiltered=false;fastFiltered=false;archiveCountReady=false;catalogError=false;indexCursor=null;items=[];hasMore=false;catalogTotals=0;$('#retryCatalog').hidden=true;render()}catalogBusy=true;if(!items.length)$('#grid').innerHTML='<div class="empty">Başlık listesi getiriliyor…</div>';$('#load').hidden=false;$('#load').textContent='Tam dizinden başlıklar ve afişler yükleniyor…';$('#filterstatus').textContent='Başlık listesi getiriliyor; eksik afişler liste açıldıktan sonra tamamlanır.';try{const p=new URLSearchParams({defer_details:'1',fast:platforms.active()||!$('#deepScan').checked?'1':'0',type:effectiveType(),sort:platforms.active()?$('#sort').value:$('#sort').value==='imdb'?'imdb':$('#sort').value==='title'?'title':'popular',query:$('#search').value.trim(),adult:$('#adult').checked?'1':'0',hide_watched:$('#hide').checked?'1':'0',hide_hidden:'1',genres_movie:filtersApi.idsFor(selectedGenres(),'movie').join('|'),genres_tv:filtersApi.idsFor(selectedGenres(),'tv').join('|'),genre_selected:selectedGenres()&&selectedGenres()!=='unknown'?'1':'0',genre_unknown:selectedGenres()==='unknown'?'1':'0',without_genres_movie:selectedGenres()==='unknown'?filtersApi.knownGenres('movie'):'',without_genres_tv:selectedGenres()==='unknown'?filtersApi.knownGenres('tv'):'',country:$('#country').value,year:$('#year').value,year_from:readYearRange().yearFrom,year_to:readYearRange().yearTo,original_language:$('#originalLanguage').value,min_votes:$('#minVotes').value,runtime_min:window.PerdeFeatures?.duration().min||'',runtime_max:window.PerdeFeatures?.duration().max||'',country_mode:$('#countryMode').value,...platforms.selection()});if(indexCursor)p.set('cursor',indexCursor);const r=await responseCache.read('/api/catalog-index?'+p,{signal});noteCatalogueCache(r);const d=await r.json();if(!r.ok)throw Error(d.error==='server_unavailable'?'Sunucu isteği tamamlayamadı. Aynı sonuç sayfasını yeniden deneyebilirsin.':d.error==='metadata_unavailable'?'TMDB ayrıntılarına geçici olarak ulaşılamadı. Tarama bu noktada durdu; yeniden deneyince aynı yerden devam eder.':d.error==='index_importing'?'Tam başlık dizini aktarılıyor. Aktarım tamamlanınca bu görünüm açılacak.':catalogueErrorMessage(r.status,d.error));if(n!==request)return;indexCursor=d.next_cursor;hasMore=Boolean(indexCursor);window.PerdeFeatures?.pageReceived(d.results);indexSnapshot=d.snapshot;archiveFiltered=Boolean(d.filtered);fastFiltered=d.source==='fast_filtered_discovery';fastCapped=Boolean(d.capped);countCheckPending=archiveCountsCompleteGeneration===detailGeneration?false:Boolean(d.count_pending)||countRequestGeneration===detailGeneration;if(!countCheckPending)archiveCountsCompleteGeneration=detailGeneration;fastCandidateTotal=Number(d.candidate_total)||0;archiveScanned+=Number(d.scanned)||0;catalogTotals=d.total_results??d.total_catalog_results??0;catalogueStartupSafe=d.source==='static_title_index'||d.source==='fast_filtered_discovery';if(!append)archiveBaseTotal=d.total_before_exclusions??catalogTotals;if(archiveCountsCompleteGeneration===detailGeneration){for(const id of d.eligible_mark_ids||[])archiveEligibleMarks.add(id)}else archiveEligibleMarks=new Set(d.eligible_mark_ids||[]);archiveCountReady=true;const rows=d.results.map(x=>normalize(x,x.media_type));items=append?[...new Map([...items,...rows].map(x=>[x.id,x])).values()]:rows;if(!hasMore&&!fastCapped&&items.length===0){confirmedEmpty=true;countAbort?.abort();countCheckPending=false;discoveryEligibleMarks=new Set();archiveCountsCompleteGeneration=detailGeneration}render(append);if(items.some(x=>x.needsDetail))hydrateVisibleTitles(detailGeneration);if(!confirmedEmpty&&countCheckPending&&countRequestGeneration!==detailGeneration){const countGeneration=detailGeneration;countRequestGeneration=countGeneration;const cp=new URLSearchParams(p);cp.delete('cursor');cp.set('counts_only','1');(countAbort?.abort(),countAbort=new AbortController(),finishArchiveCounts(cp,countAbort.signal,countGeneration)).catch(()=>{if(countGeneration===detailGeneration&&!countAbort?.signal.aborted){countRequestGeneration=-1;countFailure=true;render(true);$('#retryCatalog').hidden=false;$('#filterstatus').textContent+=' Kalan sayı doğrulanamadı; bağlantıyı yeniden deneyebilirsin.'}})}$('#summary').textContent=fastFiltered?'Hızlı filtre sonuçları':'Tam başlık dizini';$('#filterstatus').textContent=fastFiltered?'Kalan sayı, TMDB filtre eşleşmelerinden bu filtreye uyan izlediklerin ve gizlediklerin çıkarılarak hesaplanır. İki listede de olan yapım bir kez çıkarılır. Ülke toplamı ortak yapımları da içerir; yalnızca seçilen ülke kontrolü ekrandaki yapımlara uygulanır.'+($('#sort').value==='imdb'?' IMDb sıralaması yüklenen eşleşmeler üzerinde uygulanır.':'')+(['old','new'].includes($('#sort').value)?' Sıralama filtre kapsamını değiştirmez.':'')+(fastCapped?' Bu geniş seçimde kaynak 500 sayfayla sınırlı. Yıl ve tür filtreleriyle daraltabilirsin.':''):(archiveFiltered?'Tam arşiv taraması · '+archiveScanned.toLocaleString('tr-TR')+' başlık incelendi. Filtreye uyanlar gösteriliyor; kaydırdıkça bütün arşiv sırayla taranır. 500 sayfa sınırı yok.':'Tam arşiv listesi · Aşağı kaydırdıkça dizindeki bütün başlıklara ulaşabilirsin. 500 sayfa sınırı yok.')+($('#sort').value==='imdb'?' IMDb puanı eşleşmiş başlıklar yüksekten düşüğe gelir; henüz eşleşmeyen başlıklar ardından listelenir. Bütün başlıkların IMDb puanı henüz eşleşmiş değildir.':'')}catch(e){if(n===request){catalogError=true;$('#retryCatalog').hidden=false;$('#retryCatalog').textContent='Bağlantıyı yeniden dene';$('#filterstatus').textContent=e.message;$('#summary').textContent='Bağlantı sorunu';render();if(!items.length)$('#grid').innerHTML='<div class="empty">'+esc(e.message)+'</div>'}}finally{if(n===request){catalogBusy=false;if(!hasMore&&!catalogError&&!fastCapped){countAbort?.abort();countCheckPending=false;}if(!catalogError&&(!items.length||!hasMore))render(append);$('#load').hidden=!hasMore||catalogError;$('#load').textContent='Aşağı kaydırdıkça diğer başlıklar otomatik gelir.';scrollPager?.poke();
-+async function refreshFull(append=false){if(append&&(catalogBusy||!hasMore||catalogError))return;if(!append)fullAbort?.abort();fullAbort=new AbortController();const signal=fullAbort.signal;const n=++request;if(!append){confirmedEmpty=false;archiveCountsCompleteGeneration=-1;archiveBaseTotal=0;archiveEligibleMarks=new Set();fastCandidateTotal=0;countCheckPending=false;archiveScanned=0;archiveFiltered=false;fastFiltered=false;archiveCountReady=false;catalogError=false;indexCursor=null;items=[];hasMore=false;catalogTotals=0;$('#retryCatalog').hidden=true;render()}catalogBusy=true;if(!items.length)$('#grid').innerHTML='<div class="empty">Başlık listesi getiriliyor…</div>';$('#load').hidden=false;$('#load').textContent='Tam dizinden başlıklar ve afişler yükleniyor…';$('#filterstatus').textContent='Başlık listesi getiriliyor; eksik afişler liste açıldıktan sonra tamamlanır.';try{const p=new URLSearchParams({defer_details:'1',fast:platforms.active()||!$('#deepScan').checked?'1':'0',type:effectiveType(),sort:platforms.active()?$('#sort').value:$('#sort').value==='imdb'?'imdb':$('#sort').value==='title'?'title':'popular',query:$('#search').value.trim(),adult:$('#adult').checked?'1':'0',hide_watched:$('#hide').checked?'1':'0',hide_hidden:'1',genres_movie:filtersApi.idsFor(selectedGenres(),'movie').join('|'),genres_tv:filtersApi.idsFor(selectedGenres(),'tv').join('|'),genre_selected:selectedGenres()&&selectedGenres()!=='unknown'?'1':'0',genre_unknown:selectedGenres()==='unknown'?'1':'0',without_genres_movie:selectedGenres()==='unknown'?filtersApi.knownGenres('movie'):'',without_genres_tv:selectedGenres()==='unknown'?filtersApi.knownGenres('tv'):'',country:$('#country').value,year:$('#year').value,year_from:readYearRange().yearFrom,year_to:readYearRange().yearTo,original_language:$('#originalLanguage').value,min_votes:$('#minVotes').value,runtime_min:window.PerdeFeatures?.duration().min||'',runtime_max:window.PerdeFeatures?.duration().max||'',country_mode:$('#countryMode').value,...platforms.selection()});if(indexCursor)p.set('cursor',indexCursor);const r=await responseCache.read('/api/catalog-index?'+p,{signal});noteCatalogueCache(r);const d=await r.json();if(!r.ok)throw Error(d.error==='server_unavailable'?'Sunucu isteği tamamlayamadı. Aynı sonuç sayfasını yeniden deneyebilirsin.':d.error==='metadata_unavailable'?'TMDB ayrıntılarına geçici olarak ulaşılamadı. Tarama bu noktada durdu; yeniden deneyince aynı yerden devam eder.':d.error==='index_importing'?'Tam başlık dizini aktarılıyor. Aktarım tamamlanınca bu görünüm açılacak.':catalogueErrorMessage(r.status,d.error));if(n!==request)return;indexCursor=d.next_cursor;hasMore=Boolean(indexCursor);window.PerdeFeatures?.pageReceived(d.results);indexSnapshot=d.snapshot;archiveFiltered=Boolean(d.filtered);fastFiltered=d.source==='fast_filtered_discovery';fastCapped=Boolean(d.capped);countCheckPending=archiveCountsCompleteGeneration===detailGeneration?false:Boolean(d.count_pending)||countRequestGeneration===detailGeneration;if(!countCheckPending)archiveCountsCompleteGeneration=detailGeneration;fastCandidateTotal=Number(d.candidate_total)||0;archiveScanned+=Number(d.scanned)||0;catalogTotals=d.total_results??d.total_catalog_results??0;catalogueStartupSafe=d.source==='static_title_index'||d.source==='fast_filtered_discovery';if(!append)archiveBaseTotal=d.total_before_exclusions??catalogTotals;if(archiveCountsCompleteGeneration===detailGeneration){for(const id of d.eligible_mark_ids||[])archiveEligibleMarks.add(id)}else archiveEligibleMarks=new Set(d.eligible_mark_ids||[]);archiveCountReady=true;const rows=d.results.map(x=>normalize(x,x.media_type));items=append?[...new Map([...items,...rows].map(x=>[x.id,x])).values()]:rows;if(!hasMore&&!fastCapped&&items.length===0){confirmedEmpty=true;countAbort?.abort();countCheckPending=false;discoveryEligibleMarks=new Set();archiveCountsCompleteGeneration=detailGeneration}render(append);if(items.some(x=>x.needsDetail))hydrateVisibleTitles(detailGeneration);if(items.length&&!confirmedEmpty&&countCheckPending&&countRequestGeneration!==detailGeneration)offerFilteredCount(async()=>{const countGeneration=detailGeneration;countRequestGeneration=countGeneration;const cp=new URLSearchParams(p);cp.delete('cursor');cp.set('counts_only','1');await (countAbort?.abort(),countAbort=new AbortController(),finishArchiveCounts(cp,countAbort.signal,countGeneration)).then(()=>{if(countGeneration===detailGeneration)offerFilteredCount(null)}).catch(()=>{if(countGeneration===detailGeneration&&!countAbort?.signal.aborted){countRequestGeneration=-1;countFailure=true;render(true);$('#retryCatalog').hidden=false;$('#filterstatus').textContent+=' Kalan sayı doğrulanamadı; bağlantıyı yeniden deneyebilirsin.'}})});$('#summary').textContent=fastFiltered?'Hızlı filtre sonuçları':'Tam başlık dizini';$('#filterstatus').textContent=fastFiltered?'Kalan sayı, TMDB filtre eşleşmelerinden bu filtreye uyan izlediklerin ve gizlediklerin çıkarılarak hesaplanır. İki listede de olan yapım bir kez çıkarılır. Ülke toplamı ortak yapımları da içerir; yalnızca seçilen ülke kontrolü ekrandaki yapımlara uygulanır.'+($('#sort').value==='imdb'?' IMDb sıralaması yüklenen eşleşmeler üzerinde uygulanır.':'')+(['old','new'].includes($('#sort').value)?' Sıralama filtre kapsamını değiştirmez.':'')+(fastCapped?' Bu geniş seçimde kaynak 500 sayfayla sınırlı. Yıl ve tür filtreleriyle daraltabilirsin.':''):(archiveFiltered?'Tam arşiv taraması · '+archiveScanned.toLocaleString('tr-TR')+' başlık incelendi. Filtreye uyanlar gösteriliyor; kaydırdıkça bütün arşiv sırayla taranır. 500 sayfa sınırı yok.':'Tam arşiv listesi · Aşağı kaydırdıkça dizindeki bütün başlıklara ulaşabilirsin. 500 sayfa sınırı yok.')+($('#sort').value==='imdb'?' IMDb puanı eşleşmiş başlıklar yüksekten düşüğe gelir; henüz eşleşmeyen başlıklar ardından listelenir. Bütün başlıkların IMDb puanı henüz eşleşmiş değildir.':'')}catch(e){if(n===request){catalogError=true;$('#retryCatalog').hidden=false;$('#retryCatalog').textContent='Bağlantıyı yeniden dene';$('#filterstatus').textContent=e.message;$('#summary').textContent='Bağlantı sorunu';render();if(!items.length)$('#grid').innerHTML='<div class="empty">'+esc(e.message)+'</div>'}}finally{if(n===request){catalogBusy=false;if(!hasMore&&!catalogError&&!fastCapped){countAbort?.abort();countCheckPending=false;}if(!catalogError&&(!items.length||!hasMore))render(append);$('#load').hidden=!hasMore||catalogError;$('#load').textContent='Aşağı kaydırdıkça diğer başlıklar otomatik gelir.';scrollPager?.poke();
++async function refreshFull(append=false){if(append&&(catalogBusy||!hasMore||catalogError))return;if(!append)fullAbort?.abort();fullAbort=new AbortController();const signal=fullAbort.signal;const n=++request;if(!append){confirmedEmpty=false;archiveCountsCompleteGeneration=-1;archiveBaseTotal=0;archiveEligibleMarks=new Set();fastCandidateTotal=0;countCheckPending=false;archiveScanned=0;archiveFiltered=false;fastFiltered=false;archiveCountReady=false;catalogError=false;indexCursor=null;items=[];hasMore=false;catalogTotals=0;$('#retryCatalog').hidden=true;render()}catalogBusy=true;if(!items.length)$('#grid').innerHTML='<div class="empty">Başlık listesi getiriliyor…</div>';$('#load').hidden=false;$('#load').textContent='Tam dizinden başlıklar ve afişler yükleniyor…';$('#filterstatus').textContent='Başlık listesi getiriliyor; eksik afişler liste açıldıktan sonra tamamlanır.';try{const p=new URLSearchParams({defer_details:'1',fast:platforms.active()||!$('#deepScan').checked?'1':'0',type:effectiveType(),sort:platforms.active()?$('#sort').value:$('#sort').value==='imdb'?'imdb':$('#sort').value==='title'?'title':'popular',query:$('#search').value.trim(),adult:$('#adult').checked?'1':'0',hide_watched:$('#hide').checked?'1':'0',hide_hidden:'1',genres_movie:filtersApi.idsFor(selectedGenres(),'movie').join('|'),genres_tv:filtersApi.idsFor(selectedGenres(),'tv').join('|'),genre_selected:selectedGenres()&&selectedGenres()!=='unknown'?'1':'0',genre_unknown:selectedGenres()==='unknown'?'1':'0',without_genres_movie:selectedGenres()==='unknown'?filtersApi.knownGenres('movie'):'',without_genres_tv:selectedGenres()==='unknown'?filtersApi.knownGenres('tv'):'',country:$('#country').value,year:$('#year').value,year_from:readYearRange().yearFrom,year_to:readYearRange().yearTo,original_language:$('#originalLanguage').value,min_votes:$('#minVotes').value,runtime_min:window.PerdeFeatures?.duration().min||'',runtime_max:window.PerdeFeatures?.duration().max||'',country_mode:$('#countryMode').value,...platforms.selection()});if(indexCursor)p.set('cursor',indexCursor);const r=await responseCache.read('/api/catalog-index?'+p,{signal});noteCatalogueCache(r);const d=await r.json();if(!r.ok)throw Error(d.error==='server_unavailable'?'Sunucu isteği tamamlayamadı. Aynı sonuç sayfasını yeniden deneyebilirsin.':d.error==='metadata_unavailable'?'TMDB ayrıntılarına geçici olarak ulaşılamadı. Tarama bu noktada durdu; yeniden deneyince aynı yerden devam eder.':d.error==='index_importing'?'Tam başlık dizini aktarılıyor. Aktarım tamamlanınca bu görünüm açılacak.':catalogueErrorMessage(r.status,d.error));if(n!==request)return;indexCursor=d.next_cursor;hasMore=Boolean(indexCursor);window.PerdeFeatures?.pageReceived(d.results);indexSnapshot=d.snapshot;archiveFiltered=Boolean(d.filtered);fastFiltered=d.source==='fast_filtered_discovery';fastCapped=Boolean(d.capped);countCheckPending=archiveCountsCompleteGeneration===detailGeneration?false:Boolean(d.count_pending)||countRequestGeneration===detailGeneration;if(!countCheckPending)archiveCountsCompleteGeneration=detailGeneration;fastCandidateTotal=Number(d.candidate_total)||0;archiveScanned+=Number(d.scanned)||0;catalogTotals=d.total_results??d.total_catalog_results??0;catalogueStartupSafe=d.source==='static_title_index'||d.source==='fast_filtered_discovery';if(!append)archiveBaseTotal=d.total_before_exclusions??catalogTotals;if(archiveCountsCompleteGeneration===detailGeneration){for(const id of d.eligible_mark_ids||[])archiveEligibleMarks.add(id)}else archiveEligibleMarks=new Set(d.eligible_mark_ids||[]);archiveCountReady=true;const rows=d.results.map(x=>normalize(x,x.media_type));items=append?[...new Map([...items,...rows].map(x=>[x.id,x])).values()]:rows;if(!hasMore&&!fastCapped&&items.length===0){confirmedEmpty=true;countAbort?.abort();countCheckPending=false;discoveryEligibleMarks=new Set();archiveCountsCompleteGeneration=detailGeneration}render(append);if(items.some(x=>x.needsDetail))hydrateVisibleTitles(detailGeneration);if(items.length&&!confirmedEmpty&&countCheckPending&&countRequestGeneration!==detailGeneration)offerFilteredCount(async()=>{const countGeneration=detailGeneration;countRequestGeneration=countGeneration;const cp=new URLSearchParams(p);cp.delete('cursor');cp.set('counts_only','1');await (countAbort?.abort(),countAbort=new AbortController(),(perdeNeedsMembership()?finishDiscoveryCounts(currentFilters(),countAbort.signal,countGeneration):finishArchiveCounts(cp,countAbort.signal,countGeneration))).then(()=>{if(countGeneration===detailGeneration)offerFilteredCount(null)}).catch(()=>{if(countGeneration===detailGeneration&&!countAbort?.signal.aborted){countRequestGeneration=-1;countFailure=true;render(true);$('#retryCatalog').hidden=false;$('#filterstatus').textContent+=' Kalan sayı doğrulanamadı; bağlantıyı yeniden deneyebilirsin.'}})});$('#summary').textContent=fastFiltered?'Hızlı filtre sonuçları':'Tam başlık dizini';$('#filterstatus').textContent=fastFiltered?'Kalan sayı, TMDB filtre eşleşmelerinden bu filtreye uyan izlediklerin ve gizlediklerin çıkarılarak hesaplanır. İki listede de olan yapım bir kez çıkarılır. Ülke toplamı ortak yapımları da içerir; yalnızca seçilen ülke kontrolü ekrandaki yapımlara uygulanır.'+($('#sort').value==='imdb'?' IMDb sıralaması yüklenen eşleşmeler üzerinde uygulanır.':'')+(['old','new'].includes($('#sort').value)?' Sıralama filtre kapsamını değiştirmez.':'')+(fastCapped?' Bu geniş seçimde kaynak 500 sayfayla sınırlı. Yıl ve tür filtreleriyle daraltabilirsin.':''):(archiveFiltered?'Tam arşiv taraması · '+archiveScanned.toLocaleString('tr-TR')+' başlık incelendi. Filtreye uyanlar gösteriliyor; kaydırdıkça bütün arşiv sırayla taranır. 500 sayfa sınırı yok.':'Tam arşiv listesi · Aşağı kaydırdıkça dizindeki bütün başlıklara ulaşabilirsin. 500 sayfa sınırı yok.')+($('#sort').value==='imdb'?' IMDb puanı eşleşmiş başlıklar yüksekten düşüğe gelir; henüz eşleşmeyen başlıklar ardından listelenir. Bütün başlıkların IMDb puanı henüz eşleşmiş değildir.':'')}catch(e){if(n===request){catalogError=true;$('#retryCatalog').hidden=false;$('#retryCatalog').textContent='Bağlantıyı yeniden dene';$('#filterstatus').textContent=e.message;$('#summary').textContent='Bağlantı sorunu';render();if(!items.length)$('#grid').innerHTML='<div class="empty">'+esc(e.message)+'</div>'}}finally{if(n===request){catalogBusy=false;if(!hasMore&&!catalogError&&!fastCapped){countAbort?.abort();countCheckPending=false;}if(!catalogError&&(!items.length||!hasMore))render(append);$('#load').hidden=!hasMore||catalogError;$('#load').textContent='Aşağı kaydırdıkça diğer başlıklar otomatik gelir.';scrollPager?.poke();
   if(!catalogError&&hasMore&&!items.some(x=>!hiddenItems[x.id]&&(!$('#hide').checked||!watched[x.id]))){
    $('#grid').innerHTML='<div class="empty">Filtrene uyan sonuçlar aranıyor…</div>';
    const generation=request;
-@@ -308,14 +393,52 @@ $('#searchEverywhere').onclick=()=>{platforms.clear(false);for(const id of ['typ
+@@ -308,14 +400,52 @@ $('#searchEverywhere').onclick=()=>{platforms.clear(false);for(const id of ['typ
  async function refreshSearch(append=false){
   if(append&&(catalogBusy||!hasMore||catalogError))return;
   if(!append)searchAbort?.abort();searchAbort=new AbortController();const signal=searchAbort.signal,n=++request,f=currentFilters();
@@ -233,30 +242,47 @@ index 97bc395..790c1e4 100644
  }
  
  document.querySelectorAll('[data-searchmode]').forEach(b=>b.onclick=()=>{$('#searchMode').value=b.dataset.searchmode;selectedPerson=null;personQuery='';rememberPreferences();refresh()});
-@@ -451,51 +574,52 @@ async function loadAccountPreferences(){if(!syncReady){setTimeout(loadAccountPre
+@@ -349,7 +479,7 @@ async function readCountBatch(params,signal){
+ }
+ 
+ // Reversible personal marks; this never changes catalogue records.
+-$('#grid').addEventListener('click',e=>{const b=e.target.closest('[data-watch],[data-conceal],[data-wish]');if(!b)return;const id=b.dataset.watch||b.dataset.conceal||b.dataset.wish,kind=b.dataset.watch?'watched':b.dataset.conceal?'hidden':'wishlist',map=kind==='watched'?watched:kind==='hidden'?hiddenItems:wishlist,previous=map[id],previousWish=wishlist[id];let box=document.querySelector('#undoMark');if(!box){box=document.createElement('div');box.id='undoMark';box.setAttribute('role','status');$('.toolbar').before(box)}box.innerHTML='İşaretleme değiştirildi. <button type="button">Geri al</button>';box.querySelector('button').onclick=()=>{const m=kind==='watched'?watched:kind==='hidden'?hiddenItems:wishlist;if(previous)m[id]=previous;else delete m[id];if(kind==='watched'&&previousWish)wishlist[id]=previousWish;save();render();box.textContent='İşlem geri alındı.'}},{capture:true});
++$('#grid').addEventListener('click',e=>{const b=e.target.closest('[data-watch],[data-conceal],[data-wish]');if(!b)return;const id=b.dataset.watch||b.dataset.conceal||b.dataset.wish,kind=b.dataset.watch?'watched':b.dataset.conceal?'hidden':'wishlist',map=kind==='watched'?watched:kind==='hidden'?hiddenItems:wishlist,previous=map[id],previousWish=wishlist[id];if(kind==='hidden'&&!previous)return;let box=document.querySelector('#undoMark');if(!box){box=document.createElement('div');box.id='undoMark';box.setAttribute('role','status');$('.toolbar').before(box)}box.innerHTML='İşaretleme değiştirildi. <button type="button">Geri al</button>';box.querySelector('button').onclick=()=>{const m=kind==='watched'?watched:kind==='hidden'?hiddenItems:wishlist;if(previous)m[id]=previous;else delete m[id];if(kind==='watched'&&previousWish)wishlist[id]=previousWish;save();render();box.textContent='İşlem geri alındı.'}},{capture:true});
+ let preferenceTimer=null,preferencesLoaded=false;
+ function accountPreferences(){const data={};for(const k of ['perde-preferences','perde-platform-preferences']){try{const d=localStorage.getItem(k);if(d)data[k]=JSON.parse(d)}catch{}}return data}
+ let lastSavedPreferences=null,preferencesSaving=false;
+@@ -450,52 +580,62 @@ async function loadAccountPreferences(){if(!syncReady){setTimeout(loadAccountPre
+   undoButton.hidden=!lastAction?.ops.length;
   }
   function reset(){selected.clear();paint()}
-  async function apply(kind){
+- async function apply(kind){
 -  if(!syncReady||syncBusy||pendingOps.length){
 -   status.textContent='Önce bekleyen hesap eşitlemesinin tamamlanmasını bekle.';
 -   return;
 -  }
++ async function apply(kind,singleId){
 +  if(busy)return;
    const maps=markMaps();
    const known=new Map(items.map(item=>[item.id,item]));
-   const candidates=[...selected].filter(id=>/^(movie|tv)-\d+$/.test(id)).map(id=>known.get(id)||watched[id]||hiddenItems[id]||wishlist[id]).filter(Boolean);
+-  const candidates=[...selected].filter(id=>/^(movie|tv)-\d+$/.test(id)).map(id=>known.get(id)||watched[id]||hiddenItems[id]||wishlist[id]).filter(Boolean);
 -  const ops=candidates.filter(item=>!maps[kind][item.id]).map(item=>({kind,item,active:true}));
++  const candidates=(singleId?[singleId]:[...selected]).filter(id=>/^(movie|tv)-\d+$/.test(id)).map(id=>known.get(id)||watched[id]||hiddenItems[id]||wishlist[id]).filter(Boolean);
 +  const ops=candidates.filter(item=>!maps[kind][item.id]).map(item=>({kind,item:bulkMarkItem(item),active:true}));
    if(!ops.length){status.textContent='Seçili yapımların durumu zaten güncel.';return}
    busy=true;
 -  syncBusy=true;
-+  if(kind==='hidden')for(const op of ops)optimisticHidden.add(op.item.id);
-+  render(true);
++  if(kind==='hidden'){
++   for(const op of ops)optimisticHidden.add(op.item.id);
++   for(const card of $('#grid').querySelectorAll('.card')){
++    if(optimisticHidden.has(card.dataset.id))card.remove();
++   }
++  }
    status.textContent=ops.length+' yapım işleniyor…';
    paint();
 -  let processed=0;
+-  const confirmed=[];
 +  const finished=new Set(),rejected=[];
-   const confirmed=[];
++  const confirmed=[],unconfirmed=[];
    try{
 -   for(let start=0;start<ops.length;start+=100){
 -    const batch=ops.slice(start,start+100);
@@ -279,8 +305,9 @@ index 97bc395..790c1e4 100644
 -   status.textContent=confirmed.length+' yapım '+descriptions[kind]+'. '+(candidates.length-confirmed.length)+' yapım zaten bu durumdaydı.';
 +    for(const op of batch)finished.add(op.item.id);
 +    status.textContent=finished.size+' / '+ops.length+' yapım işlendi…';
-+   },rejected);
-+   status.textContent=confirmed.length+' yapım '+descriptions[kind]+'. '+(candidates.length-rejected.length-confirmed.length)+' yapım zaten bu durumdaydı.'+
++   },rejected,unconfirmed);
++   status.textContent=confirmed.length+' yapım '+descriptions[kind]+'. '+(candidates.length-rejected.length-unconfirmed.length-confirmed.length)+' yapım zaten bu durumdaydı.'+
++    (unconfirmed.length?' '+unconfirmed.length+' kayıt onaylanamadı. Seçimle yeniden deneyebilirsin.':'')+
 +    (rejected.length?' '+rejected.length+' yapımın kaydı geçersiz. Bu yapımlar seçili kaldı.':'');
    }catch{
 -   status.textContent=confirmed.length+' yapım '+descriptions[kind]+'. '+(ops.length-processed)+' yapımın sonucu doğrulanamadı.';
@@ -298,8 +325,12 @@ index 97bc395..790c1e4 100644
     if(typeof perdeUpdateCountsAfterMarks==='function')perdeUpdateCountsAfterMarks();
     window.PerdeFeatures?.marksChanged?.();
 -   reset();
-+   selected.clear();
-+   for(const op of ops)if(!finished.has(op.item.id))selected.add(op.item.id);
++   if(singleId){
++    if(finished.has(singleId))selected.delete(singleId);
++   }else{
++    selected.clear();
++    for(const op of ops)if(!finished.has(op.item.id))selected.add(op.item.id);
++   }
     render(true);
 -   void pullSync();
 +   paint();
@@ -307,7 +338,16 @@ index 97bc395..790c1e4 100644
    }
   }
   async function undo(action){
-@@ -629,3 +753,32 @@ function perdeFeedbackForm(container,itemId){
+@@ -554,7 +694,7 @@ async function loadAccountPreferences(){if(!syncReady){setTimeout(loadAccountPre
+   void apply(action);
+  });
+  new MutationObserver(paint).observe(grid,{childList:true});
+- window.PerdeBatchSelection={reset,busy:()=>busy};
++ window.PerdeBatchSelection={reset,busy:()=>busy,hide:id=>apply('hidden',id)};
+  const catalogueNotice=document.createElement('p');
+  catalogueNotice.setAttribute('role','status');
+  catalogueNotice.textContent='Katalog sunucusuna ulaşılamıyor. Son doğrulanan sonuçlar gösteriliyor.';
+@@ -629,3 +769,36 @@ function perdeFeedbackForm(container,itemId){
    }
   });
  })();
@@ -318,8 +358,9 @@ index 97bc395..790c1e4 100644
 +  poster:item.poster&&/^\/[a-zA-Z0-9._-]+$/.test(item.poster)?item.poster:null};
 +}
 +
-+async function submitBulkMarkGroups(ops,userId,accepted,rejected){
-+ async function send(group){
++async function submitBulkMarkGroups(ops,userId,accepted,rejected,unconfirmed=[]){
++ const groupSize=160;
++ async function send(group,maySplit=true){
 +  const options={method:'POST',headers:{'Content-Type':'application/json'},
 +   body:JSON.stringify({ops:group,userId,onlyIfInactive:true})};
 +  let response=await fetch('/api/marks-bulk',options).catch(()=>null);
@@ -328,17 +369,20 @@ index 97bc395..790c1e4 100644
 +   response=await fetch('/api/marks-bulk',options).catch(()=>null);
 +  }
 +  const result=await response?.json().catch(()=>null);
-+  if(response?.status===400&&result?.error==='invalid_item'){
-+   if(group.length===1){rejected.push(group[0]);return;}
++  const invalid=response?.status===400&&result?.error==='invalid_item';
++  const recoverable=!response||response.status>=500||response.status===413;
++  if(group.length>1&&(invalid||response?.status===413||recoverable&&maySplit)){
 +   const middle=Math.ceil(group.length/2);
-+   await send(group.slice(0,middle));
-+   await send(group.slice(middle));
++   await send(group.slice(0,middle),false);
++   await send(group.slice(middle),false);
 +   return;
 +  }
++  if(invalid){rejected.push(group[0]);return;}
++  if(recoverable){unconfirmed.push(...group);return;}
 +  if(!response?.ok||!result)throw Error('Toplu işlem doğrulanamadı.');
 +  await accepted(group,result);
 + }
-+ for(let start=0;start<ops.length;start+=50)await send(ops.slice(start,start+50));
++ for(let start=0;start<ops.length;start+=groupSize)await send(ops.slice(start,start+groupSize));
 +}
 diff --git a/perde-daily/scripts/chronology_index.py b/perde-daily/scripts/chronology_index.py
 new file mode 100644
@@ -536,6 +580,21 @@ index 0000000..dd5863e
 +  count_pending:!complete,perde_has_more:more,perde_cursor:more?JSON.stringify({type:'indexed-chronology',offset:next,signature}):null},
 +  {headers:{'Cache-Control':'private,no-store'}});
 +}
+diff --git a/perde-daily/src/snapshot-count.mjs b/perde-daily/src/snapshot-count.mjs
+index b0dd3a4..8025c29 100644
+--- a/perde-daily/src/snapshot-count.mjs
++++ b/perde-daily/src/snapshot-count.mjs
+@@ -34,7 +34,9 @@ export async function snapshotCount(request,env){
+  const r=await env.ASSETS.fetch(new Request('https://assets.invalid/platform-snapshots/count-'+String(part).padStart(2,'0')+'.json'));if(!r.ok)throw Error('snapshot_count_shard_missing');
+  const rows=await r.json(),rowIds=rows.map(x=>x[0]),corrections=await correctionRows(env,rowIds),blocked=new Set(corrections.filter(x=>x.blocked===1).map(x=>x.item_id+':'+x.provider_id));
+  const ids=rows.filter(row=>matchesSnapshotRow(row,p,blocked)).map(row=>row[0]);
++ const cursor=part+1<state.manifest.count_shards?JSON.stringify({snapshot_count:true,snapshot:state.manifest.built_at,key,part:part+1}):null;
++ if(p.get('membership_only')==='1')return Response.json({source_ids:ids,eligible_mark_ids:[],count_checked:rows.length,next_count_cursor:cursor,count_source:'daily_platform_snapshot'},{headers:{'Cache-Control':'private,no-store'}});
+  const marks=await env.DB.prepare("SELECT item_id,kind FROM marks WHERE user_id=? AND active=1 AND kind IN ('watched','hidden') AND item_id IN(SELECT value FROM json_each(?))").bind(ARCHIVE,JSON.stringify(ids)).all();
+  const personal=new Set(marks.results.map(x=>x.item_id)),excluded=new Set(marks.results.filter(x=>x.kind==='hidden'||p.get('hide_watched')==='1').map(x=>x.item_id));
+- return Response.json({source_ids:ids,eligible_mark_ids:ids.filter(x=>personal.has(x)),source_total_delta:ids.length,source_remaining_delta:ids.filter(x=>!excluded.has(x)).length,count_checked:rows.length,next_count_cursor:part+1<state.manifest.count_shards?JSON.stringify({snapshot_count:true,snapshot:state.manifest.built_at,key,part:part+1}):null,count_source:'daily_platform_snapshot',snapshot:state.manifest.snapshot},{headers:{'Cache-Control':'private,no-store'}});
++ return Response.json({source_ids:ids,eligible_mark_ids:ids.filter(x=>personal.has(x)),source_total_delta:ids.length,source_remaining_delta:ids.filter(x=>!excluded.has(x)).length,count_checked:rows.length,next_count_cursor:cursor,count_source:'daily_platform_snapshot',snapshot:state.manifest.snapshot},{headers:{'Cache-Control':'private,no-store'}});
+ }
 diff --git a/perde-daily/src/snapshot-search.mjs b/perde-daily/src/snapshot-search.mjs
 index c5c7ddc..b76e33b 100644
 --- a/perde-daily/src/snapshot-search.mjs
@@ -575,6 +634,62 @@ index c5c7ddc..b76e33b 100644
    const results = ids.flatMap(id => {
      const record=daily?.records[id];
      if(!record?.detail)return [];
+diff --git a/perde-daily/src/source-count.mjs b/perde-daily/src/source-count.mjs
+index 089f2d8..5400c38 100644
+--- a/perde-daily/src/source-count.mjs
++++ b/perde-daily/src/source-count.mjs
+@@ -78,6 +78,7 @@ export async function sourceCountBatch(request,env,ctx){
+  const snapshot=await snapshotCount(request,env);if(snapshot)return snapshot;
+ 
+  const p=new URL(request.url).searchParams;
++ const membershipOnly=p.get('membership_only')==='1';
+ 
+  // Exact production-country and runtime checks still need title details in the retained path.
+ 
+@@ -88,6 +89,7 @@ export async function sourceCountBatch(request,env,ctx){
+  const types=(p.get('type')?[p.get('type')]:['movie','tv']).filter(t=>!hasRuntime||t==='movie').filter(t=>p.get('genre_selected')!=='1'||p.get('genres_'+t));
+  const windowResult=()=>windowedCount(p,types,(type,page,window)=>pageData(env,p,type,page,ctx,window),async(ids,checked,cursor)=>{
+   ids=await filterCorrectedIds(env,ids,p);
++  if(membershipOnly)return json({source_ids:ids,eligible_mark_ids:[],count_checked:checked,next_count_cursor:cursor});
+   const rows=await env.DB.prepare("SELECT item_id,kind FROM marks WHERE user_id=? AND active=1 AND kind IN ('watched','hidden') AND item_id IN(SELECT value FROM json_each(?))").bind(ARCHIVE,JSON.stringify(ids)).all();
+   const personal=new Set(rows.results.map(x=>x.item_id)),excluded=new Set(rows.results.filter(x=>x.kind==='hidden'||p.get('hide_watched')==='1').map(x=>x.item_id));
+   return json({source_ids:ids,eligible_mark_ids:ids.filter(x=>personal.has(x)),source_total_delta:ids.length,source_remaining_delta:ids.filter(x=>!excluded.has(x)).length,count_checked:checked,next_count_cursor:cursor});
+@@ -108,7 +110,7 @@ export async function sourceCountBatch(request,env,ctx){
+ 
+  }catch{return json({error:'invalid_cursor'},400)}
+ 
+- if(state.t>=types.length)return json({eligible_mark_ids:[],source_total_delta:0,source_remaining_delta:0,count_checked:0,next_count_cursor:null,source_total:0});
++ if(state.t>=types.length)return json({source_ids:[],eligible_mark_ids:[],source_total_delta:0,source_remaining_delta:0,count_checked:0,next_count_cursor:null,source_total:0});
+ 
+  try{
+ 
+@@ -116,7 +118,7 @@ export async function sourceCountBatch(request,env,ctx){
+ 
+    if(first.total_pages>500){if(p.get('dated')==='1')return await windowResult();return json({error:'source_count_limit',message:'Tarihsiz geniş seçim sayfa sınırını aşıyor; yıl sıralamasıyla tam sayım yapılabilir.'},503)}
+ 
+-   const other=types.length>1?await pageData(env,p,types[1-typeIndex],1,ctx):null;
++   const other=!membershipOnly&&types.length>1?await pageData(env,p,types[1-typeIndex],1,ctx):null;
+ 
+    if(other?.total_pages>500){if(p.get('dated')==='1')return await windowResult();return json({error:'source_count_limit',message:'Tarihsiz geniş seçim sayfa sınırını aşıyor; yıl sıralamasıyla tam sayım yapılabilir.'},503)}
+ 
+@@ -126,13 +128,14 @@ export async function sourceCountBatch(request,env,ctx){
+ 
+    const rows=pages.flatMap((x,i)=>i===0?x.results.slice(state.offset):x.results).filter(x=>!p.get('year')||String(x[type==='movie'?'release_date':'first_air_date']||'').slice(0,4)===p.get('year')),ids=await filterCorrectedIds(env,[...new Set(rows.map(x=>type+'-'+x.id))],p);
+ 
++   state.page=last+1;state.offset=0;if(state.page>first.total_pages){state.t++;state.page=1}
++   const cursor=state.t<types.length?JSON.stringify(state):null;
++   if(membershipOnly)return json({source_ids:ids,eligible_mark_ids:[],count_checked:ids.length,next_count_cursor:cursor});
+    const marked=await env.DB.prepare("SELECT item_id,kind FROM marks WHERE user_id=? AND active=1 AND kind IN ('watched','hidden') AND item_id IN (SELECT value FROM json_each(?))").bind(ARCHIVE,JSON.stringify(ids)).all();
+ 
+    const personal=new Set(marked.results.map(x=>x.item_id)),excluded=new Set(marked.results.filter(x=>x.kind==='hidden'||p.get('hide_watched')==='1').map(x=>x.item_id));
+ 
+-   state.page=last+1;state.offset=0;if(state.page>first.total_pages){state.t++;state.page=1}
+-
+-   return json({source_ids:ids,eligible_mark_ids:ids.filter(id=>personal.has(id)),source_total_delta:ids.length,source_remaining_delta:ids.filter(id=>!excluded.has(id)).length,count_checked:ids.length,next_count_cursor:state.t<types.length?JSON.stringify(state):null,source_total:sourceTotal});
++   return json({source_ids:ids,eligible_mark_ids:ids.filter(id=>personal.has(id)),source_total_delta:ids.length,source_remaining_delta:ids.filter(id=>!excluded.has(id)).length,count_checked:ids.length,next_count_cursor:cursor,source_total:sourceTotal});
+ 
+  }catch{return json({error:'source_count_unavailable'},502)}
+ 
 diff --git a/perde-daily/src/supplemental-search.mjs b/perde-daily/src/supplemental-search.mjs
 index 383a934..f73eab5 100644
 --- a/perde-daily/src/supplemental-search.mjs
@@ -638,7 +753,7 @@ index 383a934..f73eab5 100644
    return Response.json(data, {headers: {'Cache-Control': 'private,no-store'}});
  }
 diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
-index e0ef66e..53705cd 100644
+index e0ef66e..a181f45 100644
 --- a/perde-daily/src/worker.mjs
 +++ b/perde-daily/src/worker.mjs
 @@ -1,5 +1,6 @@
@@ -654,7 +769,7 @@ index e0ef66e..53705cd 100644
  const redirect=location=>new Response(null,{status:303,headers:{Location:location,'Cache-Control':'no-store'}});
  const ownerId='perde-owner';
 -const UI_BUILD='2026-12-02-metadata-audit-v5';
-+const UI_BUILD='2026-12-03-filter-bulk-v18';
++const UI_BUILD='2026-12-03-fast-results-v20';
  async function backup(env,account) {
    if(['durable','d1','kv'].includes(env.PERDE_STORE)&&env.ARCHIVE_STORE)return archiveStub(env).fetch('https://archive.internal/backup?user='+encodeURIComponent(account.id));
    const [marks,ratings,preferences]=await Promise.all([
@@ -695,10 +810,10 @@ index e0ef66e..53705cd 100644
        if(response.ok&&retainedCount){
          const data=await response.json();if(Array.isArray(data.source_ids)){const ids=await filterCorrectedIds(env,data.source_ids,url.searchParams),rows=await env.DB.prepare("SELECT item_id,kind FROM marks WHERE user_id=? AND active=1 AND kind IN ('watched','hidden') AND item_id IN(SELECT value FROM json_each(?))").bind(ARCHIVE,JSON.stringify(ids)).all(),excluded=new Set(rows.results.filter(x=>x.kind==='hidden'||url.searchParams.get('hide_watched')==='1').map(x=>x.item_id));data.source_ids=ids;data.source_total_delta=ids.length;data.source_remaining_delta=ids.filter(id=>!excluded.has(id)).length}response=json(data);
 diff --git a/perde-daily/tests/bulk-marks.test.mjs b/perde-daily/tests/bulk-marks.test.mjs
-index 7ed72a4..7eff3bc 100644
+index 7ed72a4..e873810 100644
 --- a/perde-daily/tests/bulk-marks.test.mjs
 +++ b/perde-daily/tests/bulk-marks.test.mjs
-@@ -8,6 +8,20 @@ const vendor = await readFile(new URL('../vendor/application.mjs', import.meta.u
+@@ -8,6 +8,36 @@ const vendor = await readFile(new URL('../vendor/application.mjs', import.meta.u
  const validators = vendor.slice(vendor.indexOf('function o12(e15)'), vendor.indexOf('async function s12()'));
  const endpoint = vendor.slice(vendor.indexOf('async function c11(n27)'), vendor.indexOf('var i12, a12;'));
  
@@ -714,6 +829,22 @@ index 7ed72a4..7eff3bc 100644
 +  await run(['a','bad','b'],'owner',group=>accepted.push(...group),rejected);
 +  assert.deepEqual(accepted,['a','b']);
 +  assert.deepEqual(rejected,['bad']);
++});
++
++test('320 selected titles finish in two groups after a temporary failure',async()=>{
++ const app=await readFile(new URL('../public/app.js',import.meta.url),'utf8');
++ const requests=[];
++ const fetch=async(_path,options)=>{
++  const {ops}=JSON.parse(options.body);
++  requests.push(ops.length);
++  return requests.length===1?new Response('',{status:503}):Response.json({changed:[]});
++ };
++ const run=vm.runInNewContext(app.slice(app.indexOf('async function submitBulkMarkGroups('))+'\nsubmitBulkMarkGroups',{fetch,setTimeout});
++ const ids=Array.from({length:320},(_,index)=>index),accepted=[],rejected=[],unconfirmed=[];
++ await run(ids,undefined,group=>accepted.push(...group),rejected,unconfirmed);
++ assert.deepEqual(requests,[160,160,160]);
++ assert.deepEqual(accepted,ids);
++ assert.deepEqual([...rejected,...unconfirmed],[]);
 +});
 +
  test('bulk changes preserve existing records and undo rejects a newer change', async () => {
@@ -936,7 +1067,7 @@ index 0000000..6005e9f
 +        self.assertEqual(later['through'],'1890-01-02')
 +        self.assertEqual([row['id'] for row in later['rows']],[1,2])
 diff --git a/perde-daily/vendor/application.mjs b/perde-daily/vendor/application.mjs
-index 9901131..5d12064 100644
+index 9901131..a5e08e6 100644
 --- a/perde-daily/vendor/application.mjs
 +++ b/perde-daily/vendor/application.mjs
 @@ -7607,7 +7607,9 @@ async function c11(n27) {
@@ -1112,7 +1243,7 @@ index 9901131..5d12064 100644
    const reset = "if(!append)window.PerdeFeatures?.resetPaging();";
    if (!source.includes(reset)) throw Error("paging_reset_marker_missing");
    source = source.replace(reset, "if(!append){window.PerdeFeatures?.resetPaging();perdeEmptyPages=0;perdeExactFiltered=null;perdePendingSourceTotal=null;perdeSourceCursors={movie:null,tv:null};}");
-@@ -22217,7 +22256,7 @@ render=function(preserveScroll=false){perdeOriginalRender(preserveScroll);perdeS
+@@ -22217,16 +22256,16 @@ render=function(preserveScroll=false){perdeOriginalRender(preserveScroll);perdeS
   if(catalogBusy&&!items.length){$('#grid').innerHTML='<div class="empty">Se\xE7imlerine g\xF6re yap\u0131mlar y\xFCkleniyor\u2026</div>';$('#count').textContent='Sonu\xE7lar y\xFCkleniyor\u2026';return;}
   if(!$('#search').value.trim()&&$('#sort').value!=='recommended'){
    if(usingFull()){$('#count').textContent=libraryStats?'Bu filtrede toplam: '+number(libraryCountBreakdown().total)+' \xB7 '+remainingLabel+number(libraryCountBreakdown().remaining):'Kalan say\u0131 do\u011Frulan\u0131yor\u2026';}
@@ -1121,6 +1252,18 @@ index 9901131..5d12064 100644
   }
  };
  if(!syncReady){$('#badge').textContent='Yükleniyor';$('#count').textContent='Arşivin ve kişisel kayıtların yükleniyor…';$('#grid').innerHTML='<div class="empty">Arşivin ve kişisel kayıtların yükleniyor…</div>';}
+ const perdeSharedRender=render;render=function(preserveScroll=false){perdeSharedRender(preserveScroll);if(!syncReady||$('#search').value.trim()||!perdeNeedsMembership())return;$('#libraryBreakdown').textContent='';const snapshot=window.PerdeMembership?.get(perdeMembershipParams(currentFilters()));if(snapshot?.pending){$('#libraryTotal').textContent='Filtre sonrası kalan hesaplanıyor…';$('#count').textContent='Bu filtrede kalan sayı doğrulanıyor · '+snapshot.checked.toLocaleString('tr-TR')+' kaynak kaydı kontrol edildi';return;}if(snapshot?.error){$('#libraryTotal').textContent='Filtre sonrası kalan hesaplanamadı.';$('#count').textContent=snapshot.reason==='source_count_limit'?'Tarihsiz geniş seçimde kaynak sınırına ulaşıldı. Yıl sıralamasıyla tam sayım yapılabilir.':'Sayı kontrolü tamamlanamadı. Yeniden dene; bu hata 0 sonuç anlamına gelmez.';$('#retryCatalog').hidden=false;return;}if(!snapshot?.complete)return;const {hidden,seen,both,remaining}=window.PerdeMembership.partition(snapshot.ids,watched,hiddenItems,$('#hide').checked),summary='Bu filtrede toplam: '+snapshot.ids.size.toLocaleString('tr-TR')+' · Gizlenen: '+hidden.toLocaleString('tr-TR')+' · İzlenen: '+seen.toLocaleString('tr-TR')+(both?' · İkisinde: '+both.toLocaleString('tr-TR'):'')+' · Keşfette kalan: '+remaining.toLocaleString('tr-TR');$('#libraryTotal').textContent=summary;if(tab==='all')$('#count').textContent=summary+' · Ekranda: '+Math.min(visibleTotal,visibleLimit).toLocaleString('tr-TR');};
+ finishDiscoveryCounts=async function(f,signal,generation){
+  const duration=window.PerdeFeatures?.duration()||{},params=perdeMembershipParams(f);
+- if(perdeNeedsMembership()){const entry=await window.PerdeMembership.ensure(params);if(generation!==detailGeneration)return;if(!entry.complete)throw Error('count_verification_failed');discoveryEligibleMarks=new Set(entry.ids);perdeExactFiltered={total:entry.ids.size,eligible:new Set(entry.ids),completeSource:true};render(true);return;}
+- let counted=new Set(),sourceIds=new Set();let checked=0,sourceTotal=0,sourceRemaining=0;const scan=Boolean(platforms.active()||f.country&&f.countryMode==='exclusive'||duration.min||duration.max);if(scan)params.set('source_count','1');const signature=new URLSearchParams(params);signature.delete('hide_watched');signature.sort();const key=(syncUser?.id||'')+'|'+personalRevision+'|'+(window.PerdePlatforms?.correctionRevision?.()||0)+'|'+signature;perdeActiveCountKey=key;const memo=perdeCountCache.get(key)||perdeReadCountMemo(key);if(memo&&Date.now()-memo.at<1800000){discoveryEligibleMarks=new Set(memo.eligible);if(scan)perdeExactFiltered={total:memo.total,eligible:new Set(memo.eligible),completeSource:Boolean(memo.completeSource)};render(true);return;}
+- while(generation===detailGeneration){const response=await readCountBatch(params,signal);if(!response.ok)throw Error('counts');const data=await response.json();if(generation!==detailGeneration)return;if(!Array.isArray(data.eligible_mark_ids))throw Error('counts');for(const id of (data.source_ids||data.eligible_mark_ids))counted.add(id);if(Array.isArray(data.source_ids)){for(const id of data.source_ids)sourceIds.add(id);sourceTotal=sourceIds.size}else sourceTotal+=Number(data.source_total_delta)||0;sourceRemaining+=Number(data.source_remaining_delta)||0;checked+=Number(data.count_checked)||0;countProgress=' \xB7 '+checked.toLocaleString('tr-TR')+(scan?' kaynak kayd\u0131 kontrol edildi':' ki\u015Fisel kay\u0131t kontrol edildi');if(data.next_count_cursor==null){for(const id of perdeCurrentEligibleIds())counted.add(id);if(scan)perdeExactFiltered={total:sourceTotal,eligible:counted,completeSource:sourceIds.size>0};if(scan)window.PerdeMembership?.publish(params,sourceIds);discoveryEligibleMarks=counted;perdeCountCache.set(key,{at:Date.now(),eligible:new Set(counted),total:sourceTotal,completeSource:sourceIds.size>0});while(perdeCountCache.size>8)perdeCountCache.delete(perdeCountCache.keys().next().value);perdeSaveCountMemo(key,perdeCountCache.get(key));render(true);return;}params.set('count_cursor',data.next_count_cursor);render(true);}
++ const saved=window.PerdeMembership?.get(params);if(saved?.complete){discoveryEligibleMarks=saved.ids;perdeExactFiltered={total:saved.ids.size,eligible:saved.ids,completeSource:true};render(true);return;}
++ let counted=new Set(),sourceIds=new Set();let checked=0,sourceTotal=0,sourceRemaining=0;const scan=perdeNeedsMembership()||params.get('dated')==='1';if(scan){params.set('source_count','1');params.set('membership_only','1');}const signature=new URLSearchParams(params);signature.delete('hide_watched');signature.sort();const key=(syncUser?.id||'')+'|'+personalRevision+'|'+(window.PerdePlatforms?.correctionRevision?.()||0)+'|'+signature;perdeActiveCountKey=key;const memo=perdeCountCache.get(key)||perdeReadCountMemo(key);if(memo&&Date.now()-memo.at<1800000){discoveryEligibleMarks=new Set(memo.eligible);if(scan)perdeExactFiltered={total:memo.total,eligible:new Set(memo.eligible),completeSource:Boolean(memo.completeSource)};render(true);return;}
++ while(generation===detailGeneration){const response=await readCountBatch(params,signal);if(!response.ok)throw Error('counts');const data=await response.json();if(generation!==detailGeneration)return;if(!Array.isArray(data.eligible_mark_ids))throw Error('counts');if(scan&&!Array.isArray(data.source_ids))throw Error('source_membership_missing');for(const id of data.eligible_mark_ids)counted.add(id);if(Array.isArray(data.source_ids)){for(const id of data.source_ids)sourceIds.add(id);sourceTotal=sourceIds.size}else sourceTotal+=Number(data.source_total_delta)||0;sourceRemaining+=Number(data.source_remaining_delta)||0;checked+=Number(data.count_checked)||0;countProgress=' \xB7 '+checked.toLocaleString('tr-TR')+(scan?' kaynak kayd\u0131 kontrol edildi':' ki\u015Fisel kay\u0131t kontrol edildi');if(data.next_count_cursor==null){if(scan){counted=sourceIds;perdeExactFiltered={total:sourceTotal,eligible:counted,completeSource:true};window.PerdeMembership?.publish(perdeMembershipParams(f),sourceIds);}else for(const id of perdeCurrentEligibleIds())counted.add(id);discoveryEligibleMarks=counted;perdeCountCache.set(key,{at:Date.now(),eligible:new Set(counted),total:sourceTotal,completeSource:scan});while(perdeCountCache.size>8)perdeCountCache.delete(perdeCountCache.keys().next().value);perdeSaveCountMemo(key,perdeCountCache.get(key));render(true);return;}params.set('count_cursor',data.next_count_cursor);$('#count').textContent='Tam sayı hesaplanıyor…'+countProgress;}
+ };
+ `;
+   source = source.replace("function queueMarkSave(){", "function queueMarkSave(){perdeUpdateCountsAfterMarks();");
 @@ -22433,3 +22472,5 @@ export {
    attachIMDb,
    entry_default as default
