@@ -1,5 +1,5 @@
 diff --git a/perde-daily/public/app.js b/perde-daily/public/app.js
-index 97bc395..15f31b2 100644
+index 97bc395..0e894a0 100644
 --- a/perde-daily/public/app.js
 +++ b/perde-daily/public/app.js
 @@ -1,6 +1,27 @@
@@ -178,7 +178,7 @@ index 97bc395..15f31b2 100644
  $('#export').onclick=async()=>{try{if(!syncReady)throw Error('Hesap bağlantısı gerekli.');await flushSync();if(pendingOps.length)throw Error('Kaydedilmemiş işlemler var. Eşitleme tamamlanınca tekrar dene.');const r=await fetch('/api/backup',{cache:'no-store'});if(!r.ok)throw Error('Tam yedek alınamadı.');const d=await r.json();d.watched=watched;d.hidden=hiddenItems;d.wishlist=wishlist;d.preferences={};for(const k of ['perde-preferences','perde-platform-preferences']){const v=localStorage.getItem(k);if(v)d.preferences[k]=JSON.parse(v)}const u=URL.createObjectURL(new Blob([JSON.stringify(d,null,2)],{type:'application/json'}));const a=document.createElement('a');a.href=u;a.download='perde-tam-yedek.json';a.click();setTimeout(()=>URL.revokeObjectURL(u),1000);$('#backupstatus').textContent='Listeler, kişisel puanlar ve tercihler yedeklendi.'}catch(e){$('#backupstatus').textContent=e.message}};$('#import').onclick=()=>$('#file').click();$('#file').onchange=async e=>{try{if(!syncReady)throw Error();const f=e.target.files[0];if(!f)return;if(f.size>50000000)throw Error();const d=JSON.parse(await f.text());if(![1,2,3,4].includes(d.version)||!d.watched||Array.isArray(d.watched)||typeof d.watched!=='object')throw Error();if(d.hidden&&(typeof d.hidden!=='object'||Array.isArray(d.hidden)))throw Error();for(const [k,x]of Object.entries({...d.watched,...(d.hidden||{}),...(d.wishlist||{})})){if(!x||x.id!==k||! /^(demo-\d+|movie-\d+|tv-\d+)$/.test(k)||typeof x.title!=='string'||!Array.isArray(x.genres)||!['movie','tv'].includes(x.type)||typeof x.year!=='number'||(x.rating!=null&&typeof x.rating!=='number')||(x.poster!=null&&!/^\/[a-zA-Z0-9._-]+$/.test(x.poster)))throw Error();x.color='#496355'}if(d.wishlist&&(typeof d.wishlist!=='object'||Array.isArray(d.wishlist)))throw Error();if(d.version===4){if(!Array.isArray(d.personalRatings)||d.personalRatings.some(r=>!Number.isInteger(r.rating)||r.rating<1||r.rating>10||!r.item||!/^(movie|tv)-\d+$/.test(r.item.id)||typeof r.item.title!=='string'||!Array.isArray(r.item.genres)))throw Error();for(const r of d.personalRatings){if(!syncReady)throw Error();const response=await fetch('/api/personal-ratings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({userId:syncUser.id,...r})});if(!response.ok)throw Error('Puan aktarımı tamamlanamadı; yedeği tekrar yükleyebilirsin.')}for(const k of ['perde-preferences','perde-platform-preferences'])if(d.preferences?.[k]&&typeof d.preferences[k]==='object')localStorage.setItem(k,JSON.stringify(d.preferences[k]));}wishlist={...wishlist,...(d.wishlist||{})};watched={...watched,...d.watched};hiddenItems={...hiddenItems,...(d.hidden||{})};save();render();$('#backupstatus').textContent='Yedek başarıyla birleştirildi. Puan ve tercihleri görmek için sayfayı yenile.'}catch{$('#backupstatus').textContent='Yedek okunamadı. Geçerli bir Perde JSON yedeği seç.'}e.target.value=''};legacy={watched:{...watched},hidden:{...hiddenItems}};watched={};hiddenItems={};render();queueMicrotask(async()=>{updateGenreOptions();void countries();void refresh();await initSync()});
  
  document.querySelectorAll('[data-type]').forEach(b=>b.onclick=()=>{$('#type').value=b.dataset.type;updateGenreOptions();refresh()});
-@@ -253,24 +350,25 @@ async function saveMarksMirror(user,revision,data){
+@@ -253,28 +350,30 @@ async function saveMarksMirror(user,revision,data){
    if(db)db.transaction('accounts','readwrite').objectStore('accounts').put({format:2,revision,data},user);
   }catch{}
  }
@@ -199,12 +199,14 @@ index 97bc395..15f31b2 100644
 +async function pullSync(){if(window.PerdeBatchSelection?.busy())return;const viewGeneration=bulkViewGeneration;if(!syncReady||syncBusy||pendingOps.length){if(pendingOps.length&&syncTimer===null)void flushSync();return}syncBusy=true;try{const d=await checkedFetch('/api/marks');if(d.user.id!==syncUser.id){location.reload();return}if(viewGeneration!==bulkViewGeneration)return;if(!pendingOps.length){if(JSON.stringify(cleanMaps(d))!==JSON.stringify(baseline))responseCache.clear();watched=d.watched;hiddenItems=d.hidden;wishlist=d.wishlist||{};baseline=structuredClone(cleanMaps(d));cache();try{window.PerdeFeatures?.marksChanged?.()}catch{}render();loadLibraryStats();syncMessage('Eşitlendi · Telefon ve bilgisayarda aynı hesabı kullan.')}}catch(e){syncMessage(e.message)}finally{syncBusy=false;if(pendingOps.length)flushSync()}}
  $('#retrySync').onclick=()=>syncReady?(pendingOps.length?flushSync():pullSync()):initSync();
  $('#migrate').onclick=()=>{if(!syncUser?.canImportLegacy)return;if(!syncReady){syncMessage('Önce hesabına giriş yap.');return}watched={...watched,...legacy.watched};hiddenItems={...hiddenItems,...legacy.hidden};save();render();$('#backupstatus').textContent='Eski tarayıcı kayıtları hesabına eklenmek üzere alındı.'};
- window.addEventListener('focus',pullSync);window.addEventListener('online',()=>syncReady?flushSync():initSync());setInterval(pullSync,15000);
+-window.addEventListener('focus',pullSync);window.addEventListener('online',()=>syncReady?flushSync():initSync());setInterval(pullSync,15000);
++window.addEventListener('focus',pullSync);window.addEventListener('online',()=>syncReady?flushSync():initSync());setInterval(()=>{if(!document.hidden)void pullSync()},15000);
++document.addEventListener('visibilitychange',()=>{if(!document.hidden){scrollPager?.poke();void pullSync();}});
  
 -scrollPager=window.PerdeAutoScroll.createAutoPager({canLoad:()=>visibleLimit<visibleTotal||Boolean(token&&tab==='all'&&hasMore&&!catalogBusy&&!catalogError&&window.PerdeFeatures?.canAutoPage()!==false),isNear:()=>$('#scroll-sentinel').getBoundingClientRect().top<window.innerHeight+900,load:()=>{if(visibleLimit<visibleTotal){visibleLimit+=60;render(true)}else return refresh(true)}});
 -const scrollObserver=new IntersectionObserver(()=>scrollPager.poke(),{rootMargin:'900px 0px'});scrollObserver.observe($('#scroll-sentinel'));window.addEventListener('scroll',()=>scrollPager.poke(),{passive:true});window.addEventListener('resize',()=>scrollPager.poke());
 +const cataloguePrefetchDistance=1500;
-+scrollPager=window.PerdeAutoScroll.createAutoPager({delay:100,canLoad:()=>visibleLimit<visibleTotal||Boolean(token&&tab==='all'&&hasMore&&!catalogBusy&&!catalogError&&window.PerdeFeatures?.canAutoPage()!==false),isNear:()=>$('#scroll-sentinel').getBoundingClientRect().top<window.innerHeight+cataloguePrefetchDistance,load:()=>{if(visibleLimit<visibleTotal){visibleLimit+=60;render(true)}else return refresh(true)}});
++scrollPager=window.PerdeAutoScroll.createAutoPager({delay:100,canLoad:()=>!document.hidden&&(visibleLimit<visibleTotal||Boolean(token&&tab==='all'&&hasMore&&!catalogBusy&&!catalogError&&window.PerdeFeatures?.canAutoPage()!==false)),isNear:()=>$('#scroll-sentinel').getBoundingClientRect().top<window.innerHeight+cataloguePrefetchDistance,load:()=>{if(visibleLimit<visibleTotal){visibleLimit+=60;render(true)}else return refresh(true)}});
 +const scrollObserver=new IntersectionObserver(()=>scrollPager.poke(),{rootMargin:cataloguePrefetchDistance+'px 0px'});scrollObserver.observe($('#scroll-sentinel'));window.addEventListener('scroll',()=>scrollPager.poke(),{passive:true});window.addEventListener('resize',()=>scrollPager.poke());
  
 -async function refreshFull(append=false){if(append&&(catalogBusy||!hasMore||catalogError))return;if(!append)fullAbort?.abort();fullAbort=new AbortController();const signal=fullAbort.signal;const n=++request;if(!append){confirmedEmpty=false;archiveCountsCompleteGeneration=-1;archiveBaseTotal=0;archiveEligibleMarks=new Set();fastCandidateTotal=0;countCheckPending=false;archiveScanned=0;archiveFiltered=false;fastFiltered=false;archiveCountReady=false;catalogError=false;indexCursor=null;items=[];hasMore=false;catalogTotals=0;$('#retryCatalog').hidden=true;render()}catalogBusy=true;if(!items.length)$('#grid').innerHTML='<div class="empty">Başlık listesi getiriliyor…</div>';$('#load').hidden=false;$('#load').textContent='Tam dizinden başlıklar ve afişler yükleniyor…';$('#filterstatus').textContent='Başlık listesi getiriliyor; eksik afişler liste açıldıktan sonra tamamlanır.';try{const p=new URLSearchParams({defer_details:'1',fast:platforms.active()||!$('#deepScan').checked?'1':'0',type:effectiveType(),sort:platforms.active()?$('#sort').value:$('#sort').value==='imdb'?'imdb':$('#sort').value==='title'?'title':'popular',query:$('#search').value.trim(),adult:$('#adult').checked?'1':'0',hide_watched:$('#hide').checked?'1':'0',hide_hidden:'1',genres_movie:filtersApi.idsFor(selectedGenres(),'movie').join('|'),genres_tv:filtersApi.idsFor(selectedGenres(),'tv').join('|'),genre_selected:selectedGenres()&&selectedGenres()!=='unknown'?'1':'0',genre_unknown:selectedGenres()==='unknown'?'1':'0',without_genres_movie:selectedGenres()==='unknown'?filtersApi.knownGenres('movie'):'',without_genres_tv:selectedGenres()==='unknown'?filtersApi.knownGenres('tv'):'',country:$('#country').value,year:$('#year').value,year_from:readYearRange().yearFrom,year_to:readYearRange().yearTo,original_language:$('#originalLanguage').value,min_votes:$('#minVotes').value,runtime_min:window.PerdeFeatures?.duration().min||'',runtime_max:window.PerdeFeatures?.duration().max||'',country_mode:$('#countryMode').value,...platforms.selection()});if(indexCursor)p.set('cursor',indexCursor);const r=await responseCache.read('/api/catalog-index?'+p,{signal});noteCatalogueCache(r);const d=await r.json();if(!r.ok)throw Error(d.error==='server_unavailable'?'Sunucu isteği tamamlayamadı. Aynı sonuç sayfasını yeniden deneyebilirsin.':d.error==='metadata_unavailable'?'TMDB ayrıntılarına geçici olarak ulaşılamadı. Tarama bu noktada durdu; yeniden deneyince aynı yerden devam eder.':d.error==='index_importing'?'Tam başlık dizini aktarılıyor. Aktarım tamamlanınca bu görünüm açılacak.':catalogueErrorMessage(r.status,d.error));if(n!==request)return;indexCursor=d.next_cursor;hasMore=Boolean(indexCursor);window.PerdeFeatures?.pageReceived(d.results);indexSnapshot=d.snapshot;archiveFiltered=Boolean(d.filtered);fastFiltered=d.source==='fast_filtered_discovery';fastCapped=Boolean(d.capped);countCheckPending=archiveCountsCompleteGeneration===detailGeneration?false:Boolean(d.count_pending)||countRequestGeneration===detailGeneration;if(!countCheckPending)archiveCountsCompleteGeneration=detailGeneration;fastCandidateTotal=Number(d.candidate_total)||0;archiveScanned+=Number(d.scanned)||0;catalogTotals=d.total_results??d.total_catalog_results??0;catalogueStartupSafe=d.source==='static_title_index'||d.source==='fast_filtered_discovery';if(!append)archiveBaseTotal=d.total_before_exclusions??catalogTotals;if(archiveCountsCompleteGeneration===detailGeneration){for(const id of d.eligible_mark_ids||[])archiveEligibleMarks.add(id)}else archiveEligibleMarks=new Set(d.eligible_mark_ids||[]);archiveCountReady=true;const rows=d.results.map(x=>normalize(x,x.media_type));items=append?[...new Map([...items,...rows].map(x=>[x.id,x])).values()]:rows;if(!hasMore&&!fastCapped&&items.length===0){confirmedEmpty=true;countAbort?.abort();countCheckPending=false;discoveryEligibleMarks=new Set();archiveCountsCompleteGeneration=detailGeneration}render(append);if(items.some(x=>x.needsDetail))hydrateVisibleTitles(detailGeneration);if(!confirmedEmpty&&countCheckPending&&countRequestGeneration!==detailGeneration){const countGeneration=detailGeneration;countRequestGeneration=countGeneration;const cp=new URLSearchParams(p);cp.delete('cursor');cp.set('counts_only','1');(countAbort?.abort(),countAbort=new AbortController(),finishArchiveCounts(cp,countAbort.signal,countGeneration)).catch(()=>{if(countGeneration===detailGeneration&&!countAbort?.signal.aborted){countRequestGeneration=-1;countFailure=true;render(true);$('#retryCatalog').hidden=false;$('#filterstatus').textContent+=' Kalan sayı doğrulanamadı; bağlantıyı yeniden deneyebilirsin.'}})}$('#summary').textContent=fastFiltered?'Hızlı filtre sonuçları':'Tam başlık dizini';$('#filterstatus').textContent=fastFiltered?'Kalan sayı, TMDB filtre eşleşmelerinden bu filtreye uyan izlediklerin ve gizlediklerin çıkarılarak hesaplanır. İki listede de olan yapım bir kez çıkarılır. Ülke toplamı ortak yapımları da içerir; yalnızca seçilen ülke kontrolü ekrandaki yapımlara uygulanır.'+($('#sort').value==='imdb'?' IMDb sıralaması yüklenen eşleşmeler üzerinde uygulanır.':'')+(['old','new'].includes($('#sort').value)?' Sıralama filtre kapsamını değiştirmez.':'')+(fastCapped?' Bu geniş seçimde kaynak 500 sayfayla sınırlı. Yıl ve tür filtreleriyle daraltabilirsin.':''):(archiveFiltered?'Tam arşiv taraması · '+archiveScanned.toLocaleString('tr-TR')+' başlık incelendi. Filtreye uyanlar gösteriliyor; kaydırdıkça bütün arşiv sırayla taranır. 500 sayfa sınırı yok.':'Tam arşiv listesi · Aşağı kaydırdıkça dizindeki bütün başlıklara ulaşabilirsin. 500 sayfa sınırı yok.')+($('#sort').value==='imdb'?' IMDb puanı eşleşmiş başlıklar yüksekten düşüğe gelir; henüz eşleşmeyen başlıklar ardından listelenir. Bütün başlıkların IMDb puanı henüz eşleşmiş değildir.':'')}catch(e){if(n===request){catalogError=true;$('#retryCatalog').hidden=false;$('#retryCatalog').textContent='Bağlantıyı yeniden dene';$('#filterstatus').textContent=e.message;$('#summary').textContent='Bağlantı sorunu';render();if(!items.length)$('#grid').innerHTML='<div class="empty">'+esc(e.message)+'</div>'}}finally{if(n===request){catalogBusy=false;if(!hasMore&&!catalogError&&!fastCapped){countAbort?.abort();countCheckPending=false;}if(!catalogError&&(!items.length||!hasMore))render(append);$('#load').hidden=!hasMore||catalogError;$('#load').textContent='Aşağı kaydırdıkça diğer başlıklar otomatik gelir.';scrollPager?.poke();
@@ -212,7 +214,12 @@ index 97bc395..15f31b2 100644
   if(!catalogError&&hasMore&&!items.some(x=>!hiddenItems[x.id]&&(!$('#hide').checked||!watched[x.id]))){
    $('#grid').innerHTML='<div class="empty">Filtrene uyan sonuçlar aranıyor…</div>';
    const generation=request;
-@@ -308,14 +406,52 @@ $('#searchEverywhere').onclick=()=>{platforms.clear(false);for(const id of ['typ
+-  setTimeout(()=>{if(request===generation&&!catalogBusy)refresh(true)},50);
++  setTimeout(()=>{if(request===generation&&!catalogBusy&&!document.hidden)refresh(true)},50);
+  }
+ }}}
+ $('#catalogSource').onchange=()=>{if($('#sort').value==='imdb')$('#catalogSource').value='full';if(usingFull()&&!['popular','title','imdb','old','new'].includes($('#sort').value))$('#sort').value='popular';refresh()};$('#adult').onchange=()=>refresh();
+@@ -308,14 +407,52 @@ $('#searchEverywhere').onclick=()=>{platforms.clear(false);for(const id of ['typ
  async function refreshSearch(append=false){
   if(append&&(catalogBusy||!hasMore||catalogError))return;
   if(!append)searchAbort?.abort();searchAbort=new AbortController();const signal=searchAbort.signal,n=++request,f=currentFilters();
@@ -273,7 +280,7 @@ index 97bc395..15f31b2 100644
  }
  
  document.querySelectorAll('[data-searchmode]').forEach(b=>b.onclick=()=>{$('#searchMode').value=b.dataset.searchmode;selectedPerson=null;personQuery='';rememberPreferences();refresh()});
-@@ -349,7 +485,7 @@ async function readCountBatch(params,signal){
+@@ -349,7 +486,7 @@ async function readCountBatch(params,signal){
  }
  
  // Reversible personal marks; this never changes catalogue records.
@@ -282,7 +289,7 @@ index 97bc395..15f31b2 100644
  let preferenceTimer=null,preferencesLoaded=false;
  function accountPreferences(){const data={};for(const k of ['perde-preferences','perde-platform-preferences']){try{const d=localStorage.getItem(k);if(d)data[k]=JSON.parse(d)}catch{}}return data}
  let lastSavedPreferences=null,preferencesSaving=false;
-@@ -450,52 +586,71 @@ async function loadAccountPreferences(){if(!syncReady){setTimeout(loadAccountPre
+@@ -450,52 +587,71 @@ async function loadAccountPreferences(){if(!syncReady){setTimeout(loadAccountPre
    undoButton.hidden=!lastAction?.ops.length;
   }
   function reset(){selected.clear();paint()}
@@ -379,7 +386,7 @@ index 97bc395..15f31b2 100644
    }
   }
   async function undo(action){
-@@ -511,7 +666,7 @@ async function loadAccountPreferences(){if(!syncReady){setTimeout(loadAccountPre
+@@ -511,7 +667,7 @@ async function loadAccountPreferences(){if(!syncReady){setTimeout(loadAccountPre
      if(!Array.isArray(result.changed))throw Error('Sunucu geri almayı doğrulamadı.');
      const ids=new Set(result.changed.map(row=>row.item_id));
      const maps=markMaps();
@@ -388,7 +395,7 @@ index 97bc395..15f31b2 100644
      processed+=batch.length;
     }
     status.textContent=undone+' kayıt geri alındı. '+(action.ops.length-undone)+' kayıt daha sonra değiştiği için korundu.';
-@@ -554,7 +709,7 @@ async function loadAccountPreferences(){if(!syncReady){setTimeout(loadAccountPre
+@@ -554,7 +710,7 @@ async function loadAccountPreferences(){if(!syncReady){setTimeout(loadAccountPre
    void apply(action);
   });
   new MutationObserver(paint).observe(grid,{childList:true});
@@ -397,7 +404,7 @@ index 97bc395..15f31b2 100644
   const catalogueNotice=document.createElement('p');
   catalogueNotice.setAttribute('role','status');
   catalogueNotice.textContent='Katalog sunucusuna ulaşılamıyor. Son doğrulanan sonuçlar gösteriliyor.';
-@@ -629,3 +784,36 @@ function perdeFeedbackForm(container,itemId){
+@@ -629,3 +785,36 @@ function perdeFeedbackForm(container,itemId){
    }
   });
  })();
@@ -436,10 +443,10 @@ index 97bc395..15f31b2 100644
 +}
 diff --git a/perde-daily/scripts/chronology_index.py b/perde-daily/scripts/chronology_index.py
 new file mode 100644
-index 0000000..7e36dec
+index 0000000..7b2642e
 --- /dev/null
 +++ b/perde-daily/scripts/chronology_index.py
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,50 @@
 +"""Build a small, resumable prefix of the public TMDB film chronology."""
 +from datetime import date, timedelta
 +
@@ -448,7 +455,7 @@ index 0000000..7e36dec
 +FIELDS = ('id','title','original_title','release_date','poster_path','genre_ids',
 +          'adult','popularity','vote_average','vote_count','original_language','overview')
 +
-+def extend_index(client, previous, day, limit=LIMIT):
++def extend_index(client, previous, day, limit=LIMIT, *, include_adult=False):
 +    state = dict(previous or {'version':1,'start':START,'bound':START,'page':1,'rows':[]})
 +    if state.get('day') != day:
 +        state.update(day=day, attempts=0, paused=False)
@@ -462,7 +469,7 @@ index 0000000..7e36dec
 +        end = f'{1899 if year < 1900 else year}-12-31'
 +        state['attempts'] += 1
 +        try:
-+            data = client.get('discover/movie',{'include_adult':'false','sort_by':'primary_release_date.asc',
++            data = client.get('discover/movie',{'include_adult':str(include_adult).lower(),'sort_by':'primary_release_date.asc',
 +                'primary_release_date.gte':bound,'primary_release_date.lte':end,'page':page},attempts=1)
 +            raw = data['results']
 +            dates = [item.get('release_date','') for item in raw]
@@ -471,6 +478,8 @@ index 0000000..7e36dec
 +                raise ValueError('Invalid chronology response')
 +            if dates and state.get('through') and dates[0] < state['through']:
 +                raise ValueError('Source chronology changed between pages')
++            if include_adult and any(type(item.get('adult')) is not bool for item in raw):
++                raise ValueError('Missing adult classification')
 +            total_pages=int(data['total_pages'])
 +            if page==500 and total_pages>=500:
 +                raise ValueError('Date range exceeded source page limit')
@@ -485,9 +494,76 @@ index 0000000..7e36dec
 +            state['paused']=True
 +            break
 +    state['rows'] = sorted(rows.values(),key=lambda row:(row['release_date'],row['id']))
++    if include_adult:
++        state['includes_adult'] = True
 +    return state
+diff --git a/perde-daily/scripts/daily_catalog.py b/perde-daily/scripts/daily_catalog.py
+index 192f7f7..572c005 100644
+--- a/perde-daily/scripts/daily_catalog.py
++++ b/perde-daily/scripts/daily_catalog.py
+@@ -1,5 +1,5 @@
+ """Build public TMDB title indexes and IMDb buckets; never read personal D1 data."""
+-import argparse,csv,datetime as dt,gzip,hashlib,json,math,os,pathlib,struct,urllib.request
++import argparse,csv,datetime as dt,gzip,hashlib,json,math,os,pathlib,struct,urllib.error,urllib.request
+ 
+ def write_json(path,value):
+     path.parent.mkdir(parents=True,exist_ok=True)
+@@ -15,6 +15,30 @@ def download(url,path):
+             output.write(chunk);digest.update(chunk)
+     return {'url':url,'sha256':digest.hexdigest(),'last_modified':modified}
+ 
++def download_tmdb_exports(date,work):
++    kinds=[('movie','movie'),('tv','tv_series')]
++    for offset in range(2):
++        candidate=date-dt.timedelta(days=offset)
++        stamp=candidate.strftime('%m_%d_%Y')
++        downloads={}
++        try:
++            # The two adult exports may appear later. Check them before
++            # downloading the larger standard exports for an incomplete day.
++            for adult in (True,False):
++                for media_type,name in kinds:
++                    filename=('adult_' if adult else '')+name+'_ids_'+stamp+'.json.gz'
++                    path=work/filename
++                    details=download('https://files.tmdb.org/p/exports/'+filename,path)
++                    downloads[media_type,adult]=(path,details)
++        except urllib.error.HTTPError as error:
++            if offset or error.code not in (403,404):
++                raise
++            print(f'TMDB exports for {candidate} incomplete (HTTP {error.code}); trying the previous complete day.',flush=True)
++            continue
++        inputs=[(media_type,adult,downloads[media_type,adult][0])
++                for media_type,_ in kinds for adult in (False,True)]
++        return candidate.isoformat(),inputs,[downloads[media_type,adult][1] for media_type,adult,_ in inputs]
++
+ def build_catalogue(inputs,output,snapshot,minimum=1_000_000, supplements=None):
+     by_id={}
+     for media_type,adult,path in inputs:
+@@ -75,19 +99,15 @@ def main():
+     source=refresh_source(source_path)
+     supplements=supplemental_entries(source)
+     write_supplemental_search(args.output/'catalogue',supplements)
+-    date=dt.date.fromisoformat(args.date);stamp=date.strftime('%m_%d_%Y');sources=[];inputs=[]
+-    for media_type,name in [('movie','movie'),('tv','tv_series')]:
+-        for adult in [False,True]:
+-            filename=('adult_' if adult else '')+name+'_ids_'+stamp+'.json.gz';path=args.work/filename
+-            sources.append(download('https://files.tmdb.org/p/exports/'+filename,path));inputs.append((media_type,adult,path))
++    catalogue_date,inputs,sources=download_tmdb_exports(dt.date.fromisoformat(args.date),args.work)
+     ratings=args.work/'title.ratings.tsv.gz';sources.append(download('https://datasets.imdbws.com/title.ratings.tsv.gz',ratings))
+     from official_catalogue import entries
+-    catalogue=build_catalogue(inputs,args.output/'catalogue',args.date,supplements=list({entry['item_id']:entry for entry in [*entries(),*catalogue_entries(source)]}.values()));imdb=build_imdb(ratings,args.output/'imdb',args.date)
++    catalogue=build_catalogue(inputs,args.output/'catalogue',catalogue_date,supplements=list({entry['item_id']:entry for entry in [*entries(),*catalogue_entries(source)]}.values()));imdb=build_imdb(ratings,args.output/'imdb',args.date)
+     checkpoint=pathlib.Path('status/latest-public-snapshot.json')
+     if checkpoint.exists():
+         previous=json.loads(checkpoint.read_text(encoding='utf-8'))
+         if catalogue['total']<previous.get('catalogue_total',0)*0.95 or imdb['count']<previous.get('imdb_count',0)*0.95:raise ValueError('Unexpected snapshot shrink; refusing publication')
+-    write_json(args.output/'daily-status.json',{'execution_origin':'github_actions' if os.getenv('GITHUB_ACTIONS')=='true' else 'local_manual','built_at':dt.datetime.now(dt.timezone.utc).isoformat(),'catalogue_date':args.date,'catalogue_total':catalogue['total'],'imdb_count':imdb['count'],'sources':sources,'personal_data_accessed':False})
++    write_json(args.output/'daily-status.json',{'execution_origin':'github_actions' if os.getenv('GITHUB_ACTIONS')=='true' else 'local_manual','built_at':dt.datetime.now(dt.timezone.utc).isoformat(),'catalogue_date':catalogue_date,'catalogue_total':catalogue['total'],'imdb_count':imdb['count'],'sources':sources,'personal_data_accessed':False})
+     print(json.dumps({'catalogue_total':catalogue['total'],'imdb_count':imdb['count'],'personal_data_accessed':False}))
+ 
+ if __name__=='__main__':main()
 diff --git a/perde-daily/scripts/daily_platforms.py b/perde-daily/scripts/daily_platforms.py
-index 1fdcf99..cc704bf 100644
+index 1fdcf99..81ebab3 100644
 --- a/perde-daily/scripts/daily_platforms.py
 +++ b/perde-daily/scripts/daily_platforms.py
 @@ -5,6 +5,7 @@ import sys
@@ -554,16 +630,19 @@ index 1fdcf99..cc704bf 100644
          row=records[item]
          stats['attempts']+=1
          row['metadata_audit_at']=int(now)
-@@ -323,7 +330,13 @@ def main():
+@@ -323,7 +330,16 @@ def main():
      for kind in ['movie','tv']:providers.extend(client.get('watch/providers/'+kind,{'language':'en-US','watch_region':'TR'}).get('results',[]))
      stats['direct_availability']=merge_availability(records,source,providers)
      refresh_official(records)
 -    stats['metadata_audit']=audit_metadata(records,Client(key,rate=2))
 +    slow_client=Client(key,rate=2)
 +    metadata_used=sum(r.get('metadata_audit_at',-86400)//86400==int(time.time()//86400) for r in records.values())
-+    chronology=extend_index(slow_client,public_json(base+'/platform-snapshots/film-chronology.json',missing=True),today,
-+                            limit=max(0,min(12,METADATA_AUDIT_LIMIT-metadata_used)))
-+    write_json(args.output/'film-chronology.json',chronology)
++    legacy_chronology=public_json(base+'/platform-snapshots/film-chronology.json',missing=True)
++    if legacy_chronology:
++        write_json(args.output/'film-chronology.json',legacy_chronology)
++    chronology=extend_index(slow_client,public_json(base+'/platform-snapshots/film-chronology-inclusive.json',missing=True),today,
++                            limit=max(0,min(12,METADATA_AUDIT_LIMIT-metadata_used)),include_adult=True)
++    write_json(args.output/'film-chronology-inclusive.json',chronology)
 +    stats['chronology']={key:chronology.get(key) for key in ('through','attempts','paused')}
 +    stats['metadata_audit']=audit_metadata(records,slow_client,limit=METADATA_AUDIT_LIMIT-chronology.get('attempts',0))
      write_supplemental_search(args.catalogue,[{'item_id':item,'detail':r['detail']} for item,r in records.items() if r.get('detail') and (r['detail'].get('source_only') or int(item.split('-')[1])>=64_000_000)])
@@ -571,59 +650,70 @@ index 1fdcf99..cc704bf 100644
      if source['titles']:(args.output/'direct-availability.json.gz').write_bytes(gzip.compress(json.dumps(source,ensure_ascii=False).encode('utf-8')))
 diff --git a/perde-daily/src/chronology-index.mjs b/perde-daily/src/chronology-index.mjs
 new file mode 100644
-index 0000000..dd5863e
+index 0000000..7e418f0
 --- /dev/null
 +++ b/perde-daily/src/chronology-index.mjs
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,66 @@
 +import {ARCHIVE} from './database.mjs';
 +
 +const memo=new WeakMap();
 +const unsupported=['with_genres','without_genres','with_origin_country','with_original_language',
 + 'vote_count.gte','with_runtime.gte','with_runtime.lte','providers','with_watch_providers'];
 +
++async function loadIndex(assets,name){
++ let indexes=memo.get(assets);
++ if(!indexes){indexes=new Map();memo.set(assets,indexes);}
++ if(indexes.has(name))return indexes.get(name);
++ const response=await assets.fetch(new Request('https://assets.invalid/platform-snapshots/'+name+'.json'));
++ const entry=response.ok?await response.json():null;
++ const valid=entry?.version===1&&entry.through&&Array.isArray(entry.rows)?entry:null;
++ indexes.set(name,valid);
++ return valid;
++}
++
 +export async function indexedChronology(request,env,continueScan){
 + const params=new URL(request.url).searchParams;
 + if(params.get('path')!=='discover/movie'||params.get('sort_by')!=='primary_release_date.asc'||
-+    params.get('include_adult')==='true'||unsupported.some(key=>params.get(key))||
++    unsupported.some(key=>params.get(key))||
 +    params.get('language')&&params.get('language')!=='tr-TR')return continueScan();
 + const raw=params.get('perde_cursor');
 + let cursor=null,index;
++ const adult=params.get('include_adult')==='true';
 + try{
 +  if(raw){cursor=JSON.parse(raw);if(cursor.type!=='indexed-chronology')return continueScan();}
 +  if(!raw&&params.get('perde_saved_cursor'))return continueScan();
-+  let entry=memo.get(env.ASSETS);
-+  if(!entry){
-+   const response=await env.ASSETS.fetch(new Request('https://assets.invalid/platform-snapshots/film-chronology.json'));
-+   if(!response.ok)return continueScan();
-+   entry=await response.json();
-+   if(entry.version!==1||!entry.through||!Array.isArray(entry.rows))return continueScan();
-+   memo.set(env.ASSETS,entry);
++  const inclusive=await loadIndex(env.ASSETS,'film-chronology-inclusive');
++  index=inclusive?.includes_adult===true?inclusive:null;
++  if(!adult){
++   const legacy=await loadIndex(env.ASSETS,'film-chronology');
++   if(legacy&&(!index||legacy.through>index.through))index=legacy;
 +  }
-+  index=entry;
++  if(!index)return continueScan();
 + }catch{return continueScan();}
 + const signature=[params.get('primary_release_date.gte'),params.get('primary_release_date.lte'),
-+  params.get('primary_release_year'),params.get('perde_hide_watched')].join('|');
++  params.get('primary_release_year'),params.get('perde_hide_watched'),adult,index.through].join('|');
 + const offset=cursor?.signature===signature&&Number.isSafeInteger(cursor.offset)&&cursor.offset>=0?cursor.offset:0;
 + const year=params.get('primary_release_year');
 + let min=params.get('primary_release_date.gte')||index.start,max=params.get('primary_release_date.lte')||'9999-12-31';
 + if(year){if(min<year+'-01-01')min=year+'-01-01';if(max>year+'-12-31')max=year+'-12-31';}
 + if(min<index.start||min>=index.through)return continueScan();
-+ const rows=index.rows.filter(row=>row.release_date>=min&&row.release_date<=max&&row.release_date<index.through&&(!year||row.release_date.startsWith(year+'-')));
++ const rows=index.rows.filter(row=>(adult||!row.adult)&&row.release_date>=min&&row.release_date<=max&&row.release_date<index.through&&(!year||row.release_date.startsWith(year+'-')));
 + const visible=[];
 + let next=offset;
 + // A single indexed match lookup avoids a cloud database request per title.
 + if(offset<rows.length){
-+  const ids=rows.slice(offset).map(row=>'movie-'+row.id);
++  const end=Math.min(rows.length,offset+4000);
++  const ids=rows.slice(offset,end).map(row=>'movie-'+row.id);
 +  const {results}=await env.DB.prepare("SELECT item_id FROM marks WHERE user_id=? AND active=1 AND (kind='hidden' OR(kind='watched' AND ?=1)) AND item_id IN(SELECT value FROM json_each(?))")
 +   .bind(ARCHIVE,params.get('perde_hide_watched')==='1'?1:0,JSON.stringify(ids)).all();
 +  const hidden=new Set(results.map(row=>row.item_id));
-+  while(next<rows.length&&visible.length<20){
++  while(next<end&&visible.length<20){
 +   const row=rows[next++];
 +   if(!hidden.has('movie-'+row.id))visible.push({...row,media_type:'movie'});
 +  }
 + }
 + const complete=max<index.through;
-+ if(!visible.length&&!complete)return continueScan(index.through);
++ if(!visible.length&&!complete&&next>=rows.length)return continueScan(index.through);
 + const more=next<rows.length||!complete;
 + const page=Number(params.get('page'))||1;
 + return Response.json({results:visible,page,total_results:complete?rows.length:null,total_pages:more?500:page,
@@ -850,7 +940,7 @@ index 383a934..f73eab5 100644
    return Response.json(data, {headers: {'Cache-Control': 'private,no-store'}});
  }
 diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
-index e0ef66e..4bee742 100644
+index e0ef66e..c94af31 100644
 --- a/perde-daily/src/worker.mjs
 +++ b/perde-daily/src/worker.mjs
 @@ -1,5 +1,6 @@
@@ -866,7 +956,7 @@ index e0ef66e..4bee742 100644
  const redirect=location=>new Response(null,{status:303,headers:{Location:location,'Cache-Control':'no-store'}});
  const ownerId='perde-owner';
 -const UI_BUILD='2026-12-02-metadata-audit-v5';
-+const UI_BUILD='2026-12-03-chronology-resume-v28';
++const UI_BUILD='2026-12-04-index-budget-v29';
  async function backup(env,account) {
    if(['durable','d1','kv'].includes(env.PERDE_STORE)&&env.ARCHIVE_STORE)return archiveStub(env).fetch('https://archive.internal/backup?user='+encodeURIComponent(account.id));
    const [marks,ratings,preferences]=await Promise.all([
@@ -1033,8 +1123,38 @@ index 0000000..a0b0fe2
 + await check(42,'owner',{...cursor,done:true},true);
 + assert.deepEqual(pages,[12,12,1,1,1,1]);
 +});
+diff --git a/perde-daily/tests/chronology-index.test.mjs b/perde-daily/tests/chronology-index.test.mjs
+new file mode 100644
+index 0000000..051f50e
+--- /dev/null
++++ b/perde-daily/tests/chronology-index.test.mjs
+@@ -0,0 +1,24 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {indexedChronology} from '../src/chronology-index.mjs';
++
++test('the inclusive date index honours adult and hidden selections with one mark lookup',async()=>{
++ const rows=[
++  {id:1,release_date:'1921-01-01',adult:false},
++  {id:2,release_date:'1921-01-02',adult:true},
++  {id:3,release_date:'1921-01-03',adult:false},
++ ];
++ let reads=0;
++ const env={ASSETS:{async fetch(request){
++  if(!request.url.endsWith('film-chronology-inclusive.json'))return new Response(null,{status:404});
++  return Response.json({version:1,includes_adult:true,start:'1800-01-01',through:'1922-01-01',rows});
++ }},DB:{prepare(){return{bind(){return{async all(){reads++;return{results:[{item_id:'movie-1'}]}}}}}}}};
++ const base='https://perde.invalid/?path=discover/movie&sort_by=primary_release_date.asc&primary_release_year=1921&include_adult=';
++ const fallback=()=>{throw Error('the indexed year should not call TMDB')};
++ for(const [adult,ids] of [[true,[2,3]],[false,[3]]]){
++  const data=await (await indexedChronology(new Request(base+adult),env,fallback)).json();
++  assert.deepEqual(data.results.map(row=>row.id),ids);
++  assert.equal(data.perde_has_more,false);
++ }
++ assert.equal(reads,2);
++});
 diff --git a/perde-daily/tests/empty-page-continuation.test.mjs b/perde-daily/tests/empty-page-continuation.test.mjs
-index 5dd8942..03a463c 100644
+index 5dd8942..ad1ab47 100644
 --- a/perde-daily/tests/empty-page-continuation.test.mjs
 +++ b/perde-daily/tests/empty-page-continuation.test.mjs
 @@ -6,19 +6,28 @@ import vm from 'node:vm';
@@ -1082,6 +1202,26 @@ index 5dd8942..03a463c 100644
    assert.equal(second[0].more, false);
    assert.equal(second[0].rows[0].id, 7);
  });
+@@ -39,7 +49,7 @@ test('full catalogue continues empty pages and cancels continuation after a filt
+   const $ = id => nodes[id] ||= {value: '', checked: false, hidden: false, textContent: '', innerHTML: ''};
+   $('#sort').value = 'popular';
+   const timers = [], calls = [];
+-  const context = vm.createContext({$, AbortController, URLSearchParams, Set, Map,
++  const context = vm.createContext({$, AbortController, URLSearchParams, Set, Map, document:{hidden:false},
+     catalogBusy: false, hasMore: false, catalogError: false, fullAbort: null, request: 0,
+     indexCursor: null, detailGeneration: 1, countRequestGeneration: 1, countAbort: null,
+     archiveCountsCompleteGeneration: -1, items: [], fastCapped: false, watched: {}, hiddenItems: {},
+@@ -61,6 +71,10 @@ test('full catalogue continues empty pages and cancels continuation after a filt
+   assert.match($('#grid').innerHTML, /aranıyor/);
+   timers[0]();
+   assert.deepEqual(calls, [true]);
++  context.document.hidden=true;
++  timers[0]();
++  assert.deepEqual(calls, [true]);
++  context.document.hidden=false;
+   context.request++;
+   timers[0]();
+   assert.deepEqual(calls, [true]);
 diff --git a/perde-daily/tests/search-progress.test.mjs b/perde-daily/tests/search-progress.test.mjs
 new file mode 100644
 index 0000000..1208193
@@ -1183,17 +1323,55 @@ index 97349c4..c1e0d92 100644
  });
  
  test('large full-archive caches are replaced only after the pending queue was stored',()=>{
+diff --git a/perde-daily/tests/test_daily_catalog.py b/perde-daily/tests/test_daily_catalog.py
+index c0418b8..d4cea7a 100644
+--- a/perde-daily/tests/test_daily_catalog.py
++++ b/perde-daily/tests/test_daily_catalog.py
+@@ -1,8 +1,22 @@
+ import gzip,importlib.util,json,pathlib,struct,tempfile,unittest
++from unittest.mock import patch
+ spec=importlib.util.spec_from_file_location('daily_catalog',pathlib.Path(__file__).parents[1]/'scripts/daily_catalog.py');daily=importlib.util.module_from_spec(spec);spec.loader.exec_module(daily)
+ TEMP_ROOT=pathlib.Path(__file__).parents[1]/'work/test-temp'
+ TEMP_ROOT.mkdir(parents=True,exist_ok=True)
+ class PublicSnapshotTests(unittest.TestCase):
++    def test_missing_adult_export_uses_a_complete_previous_day(self):
++        def source(url,path):
++            if '12_04_2026' in url:
++                raise daily.urllib.error.HTTPError(url,403,'Unavailable',None,None)
++            return {'url':url}
++        with patch.object(daily,'download',side_effect=source) as download:
++            date,inputs,sources=daily.download_tmdb_exports(daily.dt.date(2026,12,4),TEMP_ROOT)
++        self.assertEqual(date,'2026-12-03')
++        self.assertEqual(download.call_count,5)
++        self.assertEqual([(kind,adult) for kind,adult,_ in inputs],
++                         [('movie',False),('movie',True),('tv',False),('tv',True)])
++        self.assertTrue(all('12_03_2026' in item['url'] for item in sources))
++
+     def test_catalogue_membership_sorting_and_adult_flags(self):
+         with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as temp:
+             root=pathlib.Path(temp);assert root.resolve().is_relative_to(TEMP_ROOT.resolve());source=root/'movie.gz'
 diff --git a/perde-daily/tests/test_daily_chronology_index.py b/perde-daily/tests/test_daily_chronology_index.py
 new file mode 100644
-index 0000000..6005e9f
+index 0000000..f7dee60
 --- /dev/null
 +++ b/perde-daily/tests/test_daily_chronology_index.py
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,30 @@
 +import pathlib,sys,unittest
 +sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'scripts'))
 +from chronology_index import extend_index
 +
 +class ChronologyIndexTests(unittest.TestCase):
++    def test_inclusive_index_rejects_pages_without_adult_classification(self):
++        class Source:
++            def get(self, path, params, *, attempts):
++                self.include_adult = params['include_adult']
++                return {'total_pages': 1, 'results': [{'id': 1, 'release_date': '1890-01-01'}]}
++        source = Source()
++        result = extend_index(source, None, '2026-12-04', limit=1, include_adult=True)
++        self.assertEqual(source.include_adult, 'true')
++        self.assertTrue(result['paused'])
++        self.assertEqual(result['rows'], [])
++
 +    def test_resumes_next_day_and_does_not_repeat_a_same_day_batch(self):
 +        class Source:
 +            def __init__(self):self.pages=[]
@@ -1209,7 +1387,7 @@ index 0000000..6005e9f
 +        self.assertEqual(later['through'],'1890-01-02')
 +        self.assertEqual([row['id'] for row in later['rows']],[1,2])
 diff --git a/perde-daily/vendor/application.mjs b/perde-daily/vendor/application.mjs
-index 9901131..5fb62c6 100644
+index 9901131..f5db50d 100644
 --- a/perde-daily/vendor/application.mjs
 +++ b/perde-daily/vendor/application.mjs
 @@ -7607,7 +7607,9 @@ async function c11(n27) {
@@ -1410,7 +1588,7 @@ index 9901131..5fb62c6 100644
    } catch {
      return json2({ error: "catalog_unavailable" }, 502);
    }
-@@ -22182,8 +22239,6 @@ function patchClient(source) {
+@@ -22182,15 +22239,13 @@ function patchClient(source) {
    source = source.replace("function remainingArchiveCount(){", "function remainingArchiveCount(){if(usingFull()&&libraryStats)return libraryCountBreakdown().remaining;");
    source = source.replace("syncBusy=true;try{const d=await checkedFetch('/api/marks');", "syncBusy=true;try{const revisionResponse=await fetch('/api/marks?perde_revision=1',{cache:'no-store'});if(revisionResponse.ok&&(await revisionResponse.json()).revision===personalRevision)return;const d=await checkedFetch('/api/marks');");
    source = source.replace("catch(e){syncMessage(e.message);$('#account').textContent='Hesap ba\u011Flant\u0131s\u0131 kurulamad\u0131.'}", "catch(e){syncMessage(e.message);$('#account').textContent='Hesap ba\u011Flant\u0131s\u0131 kurulamad\u0131.';$('#badge').textContent='Y\xFCklenemedi';$('#count').textContent='Ki\u015Fisel kay\u0131tlar okunamad\u0131; bu, kay\u0131tlar\u0131n\u0131n silindi\u011Fi anlam\u0131na gelmez.'}");
@@ -1419,6 +1597,14 @@ index 9901131..5fb62c6 100644
    const reset = "if(!append)window.PerdeFeatures?.resetPaging();";
    if (!source.includes(reset)) throw Error("paging_reset_marker_missing");
    source = source.replace(reset, "if(!append){window.PerdeFeatures?.resetPaging();perdeEmptyPages=0;perdeExactFiltered=null;perdePendingSourceTotal=null;perdeSourceCursors={movie:null,tv:null};}");
+   source = "let perdeEmptyPages=0,perdeExactFiltered=null,perdePendingSourceTotal=null,perdeSourceCursors={movie:null,tv:null};\n" + source;
+   const tail = "$('#load').textContent=hasMore?'A\u015Fa\u011F\u0131 kayd\u0131rd\u0131k\xE7a yeni yap\u0131mlar otomatik gelir.':'Bu se\xE7imdeki sonu\xE7lar\u0131n sonuna geldin.';scrollPager?.poke()";
+   if (!source.includes(tail)) throw Error("paging_tail_marker_missing");
+-  source = source.replace(tail, tail + `;if(!catalogError&&hasMore&&tab==='all'&&!items.some(x=>!hiddenItems[x.id]&&(!$('#hide').checked||!watched[x.id]))){$('#count').textContent='Sonraki sayfalar kontrol ediliyor; kalan say\u0131 hen\xFCz do\u011Frulanmad\u0131.';$('#grid').innerHTML='<div class="empty">\u0130zlediklerin ve gizlediklerin atlan\u0131yor\u2026</div>';perdeEmptyPages++;const generation=request;setTimeout(()=>{if(request===generation&&!catalogBusy)refresh(true)},perdeEmptyPages%10===0?300:0);}`);
++  source = source.replace(tail, tail + `;if(!catalogError&&hasMore&&tab==='all'&&!items.some(x=>!hiddenItems[x.id]&&(!$('#hide').checked||!watched[x.id]))){$('#count').textContent='Sonraki sayfalar kontrol ediliyor; kalan say\u0131 hen\xFCz do\u011Frulanmad\u0131.';$('#grid').innerHTML='<div class="empty">\u0130zlediklerin ve gizlediklerin atlan\u0131yor\u2026</div>';perdeEmptyPages++;const generation=request;setTimeout(()=>{if(request===generation&&!catalogBusy&&!document.hidden)refresh(true)},perdeEmptyPages%10===0?300:0);}`);
+   for (const attr of ["data-watch", "data-conceal", "data-wish"]) source = source.replace(attr + '="${esc(x.id)}">', attr + "=\"${esc(x.id)}\" ${x.needsDetail?'disabled':''}>");
+   source = source.replace("<small>${x.imdbRating!=null?", '<small data-perde-imdb="${esc(x.id)}">${x.imdbRating!=null?');
+   source += `
 @@ -22217,16 +22272,16 @@ render=function(preserveScroll=false){perdeOriginalRender(preserveScroll);perdeS
   if(catalogBusy&&!items.length){$('#grid').innerHTML='<div class="empty">Se\xE7imlerine g\xF6re yap\u0131mlar y\xFCkleniyor\u2026</div>';$('#count').textContent='Sonu\xE7lar y\xFCkleniyor\u2026';return;}
   if(!$('#search').value.trim()&&$('#sort').value!=='recommended'){
