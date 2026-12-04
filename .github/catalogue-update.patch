@@ -1261,14 +1261,73 @@ new file mode 100644
 +  count_pending:!complete,perde_has_more:more,perde_cursor:more?JSON.stringify({type:'indexed-chronology',offset:next,signature}):null},
 +  {headers:{'Cache-Control':'private,no-store'}});
 +}
+diff --git a/perde-daily/src/durable-journal.mjs b/perde-daily/src/durable-journal.mjs
+--- a/perde-daily/src/durable-journal.mjs
++++ b/perde-daily/src/durable-journal.mjs
+@@ -7,6 +7,19 @@
+  exec('CREATE TABLE IF NOT EXISTS perde_durable_journal(id TEXT PRIMARY KEY,metadata TEXT NOT NULL,parts INTEGER NOT NULL,legacy INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID');
+  exec('CREATE TABLE IF NOT EXISTS perde_durable_journal_parts(id TEXT NOT NULL,part INTEGER NOT NULL,data BLOB NOT NULL,PRIMARY KEY(id,part)) WITHOUT ROWID');
+  exec('CREATE TABLE IF NOT EXISTS perde_durable_journal_state(id TEXT PRIMARY KEY,started_at INTEGER NOT NULL,last_scan INTEGER NOT NULL) WITHOUT ROWID');
++ // Track insert order independently of update timestamps, including late legacy imports.
++ exec('CREATE TABLE IF NOT EXISTS perde_journal_sequence(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL)');
++ exec('CREATE TABLE IF NOT EXISTS perde_journal_epoch(id INTEGER PRIMARY KEY, token TEXT NOT NULL)');
++ exec('INSERT OR IGNORE INTO perde_journal_epoch VALUES(1,?)',crypto.randomUUID());
++ exec('CREATE TRIGGER IF NOT EXISTS perde_journal_sequence_insert AFTER INSERT ON perde_durable_journal BEGIN INSERT INTO perde_journal_sequence(id) VALUES(new.id); END');
++ exec('CREATE TRIGGER IF NOT EXISTS perde_journal_sequence_delete AFTER DELETE ON perde_durable_journal BEGIN DELETE FROM perde_journal_sequence WHERE id=old.id; END');
++ const epoch=exec('SELECT token FROM perde_journal_epoch WHERE id=1')[0].token;
++ function latestSequence(){return Number(exec("SELECT seq FROM sqlite_sequence WHERE name='perde_journal_sequence'")[0]?.seq||0)}
++ async function replayWindow(previous){
++  await legacy();
++  const through=latestSequence();
++  return {epoch,through,after:previous?.epoch===epoch&&Number.isSafeInteger(previous.through)&&previous.through>=0&&previous.through<=through?previous.through:null};
++ }
+  let scanning;
+  async function legacy(){
+   if(scanning)return scanning;
+@@ -36,10 +49,21 @@
+    exec('DELETE FROM perde_durable_journal_parts WHERE id=?',key);
+    for(let part=0;part<count;part++){const data=bytes.slice(part*chunkSize,(part+1)*chunkSize);exec('INSERT INTO perde_durable_journal_parts VALUES(?,?,?)',key,part,data.buffer)}
+   });stats.puts++;
++  const seq=exec('SELECT seq FROM perde_journal_sequence WHERE id=?',key)[0]?.seq;
++  return {epoch,through:Number(seq)};
+  }
+  async function list(options={}){
+   if(options.prefix!==prefix)return kv.list(options);
+-  await legacy();const after=options.cursor?JSON.parse(options.cursor).sqlJournalAfter:'',limit=Math.min(1000,Math.max(1,options.limit||1000));
++  const window=options.replayWindow;
++  if(window&&window.epoch===epoch&&window.after!==null){
++   const first=options.cursor?JSON.parse(options.cursor).sequenceAfter:window.after;
++   const limit=Math.min(1000,Math.max(1,options.limit||1000));
++   if(!Number.isSafeInteger(first)||first<window.after||first>window.through)throw Error('invalid_durable_journal_cursor');
++   const rows=exec('SELECT q.seq,j.id,j.metadata FROM perde_journal_sequence q JOIN perde_durable_journal j ON j.id=q.id WHERE q.seq>? AND q.seq<=? ORDER BY q.seq LIMIT ?',first,window.through,limit+1);
++   const keys=rows.slice(0,limit).map(r=>({name:r.id,metadata:JSON.parse(r.metadata)})),more=rows.length>limit;
++   return {keys,list_complete:!more,...(more?{cursor:JSON.stringify({sequenceAfter:rows[limit-1].seq})}:{})};
++  }
++  if(!window)await legacy();const after=options.cursor?JSON.parse(options.cursor).sqlJournalAfter:'',limit=Math.min(1000,Math.max(1,options.limit||1000));
+   if(typeof after!=='string')throw Error('invalid_durable_journal_cursor');
+   const rows=exec('SELECT id,metadata FROM perde_durable_journal WHERE id>? ORDER BY id LIMIT ?',after,limit+1),more=rows.length>limit,keys=rows.slice(0,limit).map(r=>({name:r.id,metadata:JSON.parse(r.metadata)}));
+   return{keys,list_complete:!more,...(more?{cursor:JSON.stringify({sqlJournalAfter:keys.at(-1).name})}:{})};
+@@ -49,5 +73,5 @@
+   // Legacy KV objects remain as recovery material. Only the SQL index expires.
+   storage.transactionSync(()=>{exec('DELETE FROM perde_durable_journal_parts WHERE id=?',key);exec('DELETE FROM perde_durable_journal WHERE id=?',key)});
+  }
+- return{get,getWithMetadata:(...args)=>kv.getWithMetadata(...args),put,list,delete:remove,stats};
++ return{get,getWithMetadata:(...args)=>kv.getWithMetadata(...args),put,list,replayWindow,delete:remove,stats};
+ }
 diff --git a/perde-daily/src/memory-sql.mjs b/perde-daily/src/memory-sql.mjs
 --- a/perde-daily/src/memory-sql.mjs
 +++ b/perde-daily/src/memory-sql.mjs
-@@ -6,13 +6,29 @@
+@@ -2,25 +2,47 @@
+ const privateWrite=sql=>/^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql)&&/\b(marks|personal_ratings|user_preferences|platform_corrections|account_bootstrap)\b/i.test(sql);
+ export function memoryDatabase(namespace,initSQL,wasm,onReplay=()=>{}){
+  const stream=bytes=>new ReadableStream({start(controller){controller.enqueue(bytes);controller.close()}});
+- let db,queue=Promise.resolve(),lastSave=0,journals=[],nextScan=Infinity,recheckUntil=0,scanning;const stats={snapshotLoads:0,snapshotWrites:0,journalWrites:0,journalReplayed:0,loadedRevision:'initial'};
++ let db,queue=Promise.resolve(),lastSave=0,journals=[],nextScan=Infinity,recheckUntil=0,scanning,journalCoverage;const stats={snapshotLoads:0,snapshotWrites:0,journalWrites:0,journalReplayed:0,loadedRevision:'initial'};
   function guarded(sql){const table=/^\s*INSERT(?:\s+OR\s+\w+)?\s+INTO\s+(marks|personal_ratings|user_preferences|platform_corrections)\b/i.exec(sql)?.[1],update=sql.search(/DO UPDATE SET/i);return table&&update>=0&&!/\bWHERE\b/i.test(sql.slice(update))?sql+' WHERE excluded.updated_at>='+table+'.updated_at':sql}
   async function openSnapshot(){
-   const entry=namespace.getWithMetadata?await namespace.getWithMetadata('archive.sqlite.b64gz',{type:'text',cacheTtl:30}):{value:await namespace.get('archive.sqlite.b64gz')},encoded=entry.value;if(!encoded)throw Error('Özel arşiv dosyası bulunamadı.');lastSave=entry.metadata?.checkpointAt||0;stats.loadedRevision=entry.metadata?.revision||'initial';
+-  const entry=namespace.getWithMetadata?await namespace.getWithMetadata('archive.sqlite.b64gz',{type:'text',cacheTtl:30}):{value:await namespace.get('archive.sqlite.b64gz')},encoded=entry.value;if(!encoded)throw Error('Özel arşiv dosyası bulunamadı.');lastSave=entry.metadata?.checkpointAt||0;stats.loadedRevision=entry.metadata?.revision||'initial';
 -  const bytes=await new Response(stream(Buffer.from(encoded,'base64')).pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
++  const entry=namespace.getWithMetadata?await namespace.getWithMetadata('archive.sqlite.b64gz',{type:'text',cacheTtl:30}):{value:await namespace.get('archive.sqlite.b64gz')},encoded=entry.value;if(!encoded)throw Error('Özel arşiv dosyası bulunamadı.');lastSave=entry.metadata?.checkpointAt||0;stats.loadedRevision=entry.metadata?.revision||'initial';journalCoverage=entry.metadata?.journalCoverage;
 +  const compressed=Buffer.from(encoded,'base64');
 +  if(compressed.length<18)throw Error('archive_snapshot_invalid');
 +  // Checkpoints are written as a single gzip member. Its footer records the
@@ -1297,7 +1356,40 @@ diff --git a/perde-daily/src/memory-sql.mjs b/perde-daily/src/memory-sql.mjs
    recheckUntil=Date.now()+120000;await reconcile(true);
   })();
   async function reconcile(force=false){if(!namespace.list||!force&&Date.now()<nextScan)return;if(scanning)return scanning;
-@@ -44,7 +60,8 @@
+-  scanning=(async()=>{journals=[];let cursor;do{const page=await namespace.list({prefix:'journal/',limit:1000,...(cursor?{cursor}:{})});journals.push(...page.keys);cursor=page.list_complete?null:page.cursor}while(cursor);
+-   const missing=journals.filter(k=>!run('SELECT id FROM archive_applied_ops WHERE id=?',[k.name]).results.length);
++  scanning=(async()=>{
++   const window=await namespace.replayWindow?.(journalCoverage);
++   if(!window||window.after===null)journals=[];
++   const incoming=[];let cursor;
++   do{const page=await namespace.list({prefix:'journal/',limit:1000,...(cursor?{cursor}:{}),...(window?{replayWindow:window}:{})});incoming.push(...page.keys);cursor=page.list_complete?null:page.cursor}while(cursor);
++   incoming.sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0);
++   journals.push(...incoming);
++   const missing=incoming.filter(k=>!run('SELECT id FROM archive_applied_ops WHERE id=?',[k.name]).results.length);
+    for(const entry of missing){
+     const text=await namespace.get(entry.name);
+-    if(!text)continue;
++    if(!text){if(window)throw Error('archive_journal_missing');continue;}
+     const op=JSON.parse(text);
+     if(!Array.isArray(op.statements)||op.statements.some(s=>!privateWrite(s.sql)))throw Error('Invalid private operation journal');
+     db.run('BEGIN');
+@@ -31,25 +53,28 @@
+      stats.journalReplayed++;
+     }catch(e){db.run('ROLLBACK');throw e}
+    }
++   if(window)journalCoverage={epoch:window.epoch,through:window.through};
+    if(missing.length)onReplay();nextScan=Date.now()<recheckUntil?Date.now()+60000:Infinity;
+   })();try{await scanning}finally{scanning=null}
+  }
+  function run(sql,params=[]){const statement=db.prepare(sql);try{statement.bind(params);const results=[];while(statement.step())results.push(statement.getAsObject());return{success:true,results,columns:statement.getColumnNames(),meta:{rows_read:0,rows_written:0,changes:/^\s*(SELECT|EXPLAIN|PRAGMA)/i.test(sql)?0:db.getRowsModified(),virtual_rows_returned:results.length}}}finally{statement.free()}}
+  async function journal(statements){
+   const at=Date.now(),id='journal/'+String(at).padStart(13,'0')+'-'+crypto.randomUUID(),privateStatements=statements.filter(s=>privateWrite(s.sql));
+-  await namespace.put(id,JSON.stringify({at,statements:privateStatements}),{metadata:{at}});run('INSERT OR IGNORE INTO archive_applied_ops VALUES(?,?)',[id,at]);journals.push({name:id,metadata:{at}});stats.journalWrites++;return{at,id};
++  const stored=await namespace.put(id,JSON.stringify({at,statements:privateStatements}),{metadata:{at}});
++run('INSERT OR IGNORE INTO archive_applied_ops VALUES(?,?)',[id,at]);journals.push({name:id,metadata:{at}});stats.journalWrites++;return{at,id,stored};
+  }
+  async function checkpoint({at,id}){
+   if(at-lastSave<15*60000)return;
    const pause=1100-(Date.now()-lastSave);if(pause>0)await new Promise(resolve=>setTimeout(resolve,pause));
    // Public metadata is replaceable cache; keep the private snapshot bounded.
    for(const table of ['catalog','perde_metadata','watch_availability','perde_imdb_links']){const n=run('SELECT COUNT(*) AS n FROM '+table).results[0].n;if(n>512)db.run('DELETE FROM '+table)}
@@ -1305,8 +1397,15 @@ diff --git a/perde-daily/src/memory-sql.mjs b/perde-daily/src/memory-sql.mjs
 +  // The mutation queue holds the database stable while gzip reads the committed file.
 +  const bytes=db.archiveBytes();
    const compressed=await new Response(stream(bytes).pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
-   await namespace.put('archive.sqlite.b64gz',Buffer.from(compressed).toString('base64'),{metadata:{checkpointAt:at,revision:id}});lastSave=Date.now();stats.snapshotWrites++;
+-  await namespace.put('archive.sqlite.b64gz',Buffer.from(compressed).toString('base64'),{metadata:{checkpointAt:at,revision:id}});lastSave=Date.now();stats.snapshotWrites++;
++  await namespace.put('archive.sqlite.b64gz',Buffer.from(compressed).toString('base64'),{metadata:{checkpointAt:at,revision:id,...(journalCoverage?{journalCoverage}:{})}});lastSave=Date.now();stats.snapshotWrites++;
    if(namespace.delete){const old=journals.filter(k=>(k.metadata?.at||at)<at-86400000).slice(0,64);for(const k of old)if(run('SELECT id FROM archive_applied_ops WHERE id=?',[k.name]).results.length){try{await namespace.delete(k.name);journals=journals.filter(x=>x.name!==k.name)}catch{}}}
+  }
+- function mutate(statements){const task=queue.catch(()=>{}).then(async()=>{await ready;await reconcile();db.run('BEGIN');let results,committed;try{results=statements.map(s=>run(guarded(s.sql),s.params));const changed=statements.filter((s,i)=>privateWrite(s.sql)&&results[i].meta.changes>0);if(changed.length)committed=await journal(changed);db.run('COMMIT')}catch(e){db.run('ROLLBACK');throw e}if(committed)try{await checkpoint(committed)}catch(e){stats.checkpointError=String(e.message)}return results});queue=task;return task}
++ function mutate(statements){const task=queue.catch(()=>{}).then(async()=>{await ready;await reconcile();db.run('BEGIN');let results,committed;try{results=statements.map(s=>run(guarded(s.sql),s.params));const changed=statements.filter((s,i)=>privateWrite(s.sql)&&results[i].meta.changes>0);if(changed.length)committed=await journal(changed);db.run('COMMIT')}catch(e){db.run('ROLLBACK');throw e}if(committed)try{const stored=committed.stored;if(journalCoverage&&stored?.epoch===journalCoverage.epoch&&stored.through===journalCoverage.through+1)journalCoverage=stored;await checkpoint(committed)}catch(e){stats.checkpointError=String(e.message)}return results});queue=task;return task}
+  function prepare(sql,params=[]){return{sql,params,bind(...values){return prepare(sql,values)},async all(){if(!/^\s*(SELECT|EXPLAIN|PRAGMA)/i.test(sql))return(await mutate([{sql,params}]))[0];await ready;await queue.catch(()=>{});await reconcile();return run(sql,params)},async run(){return this.all()},async first(column){const row=(await this.all()).results[0];return row?(column?row[column]:row):null},async raw(options){const r=await this.all(),rows=r.results.map(x=>r.columns.map(k=>x[k]));return options?.columnNames?[r.columns,...rows]:rows}}}
+  return{prepare,batch:mutate,ready,stats};
+ }
 diff --git a/perde-daily/src/runtime.mjs b/perde-daily/src/runtime.mjs
 --- a/perde-daily/src/runtime.mjs
 +++ b/perde-daily/src/runtime.mjs
@@ -2035,7 +2134,7 @@ diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
  const redirect=location=>new Response(null,{status:303,headers:{Location:location,'Cache-Control':'no-store'}});
  const ownerId='perde-owner';
 -const UI_BUILD='2026-12-02-metadata-audit-v5';
-+const UI_BUILD='2026-12-04-filter-sync-v37';
++const UI_BUILD='2026-12-04-journal-quota-v38';
  async function backup(env,account) {
    if(['durable','d1','kv'].includes(env.PERDE_STORE)&&env.ARCHIVE_STORE)return archiveStub(env).fetch('https://archive.internal/backup?user='+encodeURIComponent(account.id));
    const [marks,ratings,preferences]=await Promise.all([
@@ -2243,6 +2342,44 @@ new file mode 100644
 +  assert.equal(data.perde_has_more,false);
 + }
 + assert.equal(reads,2);
++});
+diff --git a/perde-daily/tests/durable-journal.test.mjs b/perde-daily/tests/durable-journal.test.mjs
+--- a/perde-daily/tests/durable-journal.test.mjs
++++ b/perde-daily/tests/durable-journal.test.mjs
+@@ -63,3 +63,34 @@
+   assert.equal((await a.prepare('SELECT COUNT(*) AS n FROM marks').first()).n,0);assert.equal(f.persistent.prepare('SELECT COUNT(*) AS n FROM perde_durable_journal').get().n,0);
+  }finally{f.persistent.close()}
+ });
++
++test('cold restarts read only journals newer than the verified checkpoint',async()=>{
++ const f=fixture();try{
++  const seed=new SQL.Database();seed.run(schema.join(';'));
++  const oldCheckpoint=Buffer.from(gzipSync(seed.export())).toString('base64');
++  seed.close();const key='archive.sqlite.b64gz';
++  f.kv.values.set(key,oldCheckpoint);f.kv.metadata.set(key,{checkpointAt:Date.now()-16*60000});
++  const namespace=f.open();
++  const sql='INSERT INTO marks VALUES(?,?,?,?,?,?)';
++  const args=n=>['perde-household','hidden','movie-'+n,JSON.stringify({id:'movie-'+n}),1,n];
++  for(let n=0;n<1000;n++){
++   const at=Date.now(),id='journal/'+String(at).padStart(13,'0')+'-'+String(n).padStart(4,'0');
++   await namespace.put(id,JSON.stringify({at,statements:[{sql,params:args(n)}]}),{metadata:{at}});
++  }
++  const writer=memoryDatabase(namespace,initSQL,wasm);await writer.ready;
++  await writer.prepare(sql).bind(...args(1000)).run();
++  assert.equal(writer.stats.snapshotWrites,1);
++  const newCheckpoint=f.kv.values.get(key),newMetadata=f.kv.metadata.get(key);
++  assert.equal(newMetadata.journalCoverage.through,1001);
++  await writer.prepare(sql).bind(...args(1001)).run();
++  const restarted=f.open(),db=memoryDatabase(restarted,initSQL,wasm);await db.ready;
++  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM marks').first()).n,1002);
++  assert.equal(db.stats.journalReplayed,1);
++  assert.ok(restarted.stats.rowsRead<20,'cold reads: '+restarted.stats.rowsRead);
++  // Rolling back to an older checkpoint must replay the entire remaining journal.
++  f.kv.values.set(key,oldCheckpoint);f.kv.metadata.set(key,{checkpointAt:Date.now()});
++  const recovered=memoryDatabase(f.open(),initSQL,wasm);await recovered.ready;
++  assert.equal((await recovered.prepare('SELECT COUNT(*) AS n FROM marks').first()).n,1002);
++  f.kv.values.set(key,newCheckpoint);f.kv.metadata.set(key,newMetadata);
++ }finally{f.persistent.close()}
 +});
 diff --git a/perde-daily/tests/empty-page-continuation.test.mjs b/perde-daily/tests/empty-page-continuation.test.mjs
 --- a/perde-daily/tests/empty-page-continuation.test.mjs
