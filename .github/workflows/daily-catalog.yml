@@ -21,17 +21,12 @@ jobs:
         name: Skip redundant successful daily refreshes
         run: |
           python3 - <<'PY'
-          import json, pathlib, datetime, os, urllib.request
+          import json, pathlib, datetime, os
           today=datetime.datetime.now(datetime.timezone.utc).date().isoformat()
           needed=True
           try:
               recorded=json.loads(pathlib.Path('status/latest-public-snapshot.json').read_text())
-              base='https://perde-bagimsiz.sulepiskin.workers.dev/'
-              def read(path):
-                  with urllib.request.urlopen(base+path,timeout=30) as r: return json.load(r)
-              catalog=read('catalogue/manifest.json')
-              platforms=read('platform-snapshots/manifest.json')
-              needed=not(recorded.get('execution_origin')=='github_actions' and recorded.get('catalogue_date')==today and recorded.get('platforms',{}).get('snapshot')==today and recorded.get('imdb_count',0)>0 and catalog.get('snapshot')==today and catalog.get('total',0)>0 and platforms.get('snapshot')==today and platforms.get('count',0)>10000)
+              needed=not(recorded.get('execution_origin')=='github_actions' and recorded.get('catalogue_date')==today and recorded.get('platforms',{}).get('snapshot')==today and recorded.get('imdb_count',0)>0 and recorded.get('catalogue_total',0)>0 and recorded.get('platforms',{}).get('count',0)>10000)
           except Exception:
               needed=True
           with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write('needed='+str(needed).lower()+'\n')
