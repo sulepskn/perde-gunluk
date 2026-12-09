@@ -1317,7 +1317,7 @@ diff --git a/perde-daily/src/durable-journal.mjs b/perde-daily/src/durable-journ
 diff --git a/perde-daily/src/memory-sql.mjs b/perde-daily/src/memory-sql.mjs
 --- a/perde-daily/src/memory-sql.mjs
 +++ b/perde-daily/src/memory-sql.mjs
-@@ -2,25 +2,47 @@
+@@ -2,25 +2,53 @@
  const privateWrite=sql=>/^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql)&&/\b(marks|personal_ratings|user_preferences|platform_corrections|account_bootstrap)\b/i.test(sql);
  export function memoryDatabase(namespace,initSQL,wasm,onReplay=()=>{}){
   const stream=bytes=>new ReadableStream({start(controller){controller.enqueue(bytes);controller.close()}});
@@ -1332,7 +1332,13 @@ diff --git a/perde-daily/src/memory-sql.mjs b/perde-daily/src/memory-sql.mjs
 +  if(compressed.length<18)throw Error('archive_snapshot_invalid');
 +  // Checkpoints are written as a single gzip member. Its footer records the
 +  // original byte count so decompression can write straight into the file image.
-+  const bytes=new Uint8Array(compressed.readUInt32LE(compressed.length-4));
++  const size=compressed.readUInt32LE(compressed.length-4);
++  // Keep SQLite file growth in the same buffer where the runtime supports it.
++  // Copying a full archive while it grows can exceed the Worker memory limit.
++  const buffer=typeof ArrayBuffer.prototype.resize==='function'&&size<128*1024*1024
++   ?new ArrayBuffer(size,{maxByteLength:128*1024*1024})
++   :new ArrayBuffer(size);
++  const bytes=new Uint8Array(buffer);
 +  const reader=stream(compressed).pipeThrough(new DecompressionStream('gzip')).getReader();
 +  let offset=0;
 +  try{
@@ -1373,7 +1379,7 @@ diff --git a/perde-daily/src/memory-sql.mjs b/perde-daily/src/memory-sql.mjs
      const op=JSON.parse(text);
      if(!Array.isArray(op.statements)||op.statements.some(s=>!privateWrite(s.sql)))throw Error('Invalid private operation journal');
      db.run('BEGIN');
-@@ -31,25 +53,28 @@
+@@ -31,25 +59,28 @@
       stats.journalReplayed++;
      }catch(e){db.run('ROLLBACK');throw e}
     }
@@ -2955,6 +2961,15 @@ diff --git a/perde-daily/vendor/sqlite-runtime.cjs b/perde-daily/vendor/sqlite-r
  var sa="./this.program",ta=(a,b)=>{throw b;},ua=globalThis.document?.currentScript?.src;typeof __filename!="undefined"?ua=__filename:ca&&(ua=(self.location?.href||'https://sqlite.invalid/'));var va="",wa,xa;
  if(da){var fs=require("node:fs");va=(typeof __dirname!=="undefined"?__dirname:"/")+"/";xa=a=>{a=ya(a)?new URL(a):a;return fs.readFileSync(a)};wa=async a=>{a=ya(a)?new URL(a):a;return fs.readFileSync(a,void 0)};process.argv.length>1&&(sa=process.argv[1].replace(/\\/g,"/"));process.argv.slice(2);typeof module!="undefined"&&(module.exports=k);ta=(a,b)=>{process.exitCode=a;throw b;}}else if(aa||ca){try{va=(new URL(".",ua)).href}catch{}ca&&(xa=a=>{var b=new XMLHttpRequest;b.open("GET",a,!1);b.responseType="arraybuffer";b.send(null);return new Uint8Array(b.response)});
  wa=async a=>{if(ya(a))return new Promise((d,c)=>{var e=new XMLHttpRequest;e.open("GET",a,!0);e.responseType="arraybuffer";e.onload=()=>{e.status==200||e.status==0&&e.response?d(e.response):c(e.status)};e.onerror=c;e.send(null)});var b=await fetch(a,{credentials:"same-origin"});if(b.ok)return b.arrayBuffer();throw Error(b.status+" : "+b.url);}}var Ca=console.log.bind(console),E=console.error.bind(console),Da,Ea=!1,Fa,ya=a=>a.startsWith("file://");
+@@ -112,7 +112,7 @@
+ 32768?(d.Qa=P.Za.file.node,d.Pa=P.Za.file.stream,d.Va=0,d.Ta=P.Ub??(P.Ub=new Uint8Array(0))):(d.mode&61440)===40960?(d.Qa=P.Za.link.node,d.Pa=P.Za.link.stream):(d.mode&61440)===8192&&(d.Qa=P.Za.Db.node,d.Pa=P.Za.Db.stream);d.atime=d.mtime=d.ctime=Date.now();a&&(a.Ta[b]=d,a.atime=a.mtime=a.ctime=d.atime);return d},Qa:{Wa(a){var b={};b.dev=(a.mode&61440)===8192?a.id:1;b.ino=a.id;b.mode=a.mode;b.nlink=1;b.uid=0;b.gid=0;b.rdev=a.rdev;Q(a.mode)?b.size=4096:(a.mode&61440)===32768?b.size=a.Va:(a.mode&61440)===
+ 40960?b.size=a.link.length:b.size=0;b.atime=new Date(a.atime);b.mtime=new Date(a.mtime);b.ctime=new Date(a.ctime);b.atimeMs=a.atime;b.mtimeMs=a.mtime;b.ctimeMs=a.ctime;b.blksize=4096;b.blocks=Math.ceil(b.size/b.blksize);return b},$a(a,b){for(var d of["mode","atime","mtime","ctime"])b[d]!=null&&(a[d]=b[d]);b.size!==void 0&&(b=b.size,a.Va!=b&&(d=a.Ta,a.Ta=new Uint8Array(b),a.Ta.set(d.subarray(0,Math.min(b,a.Va))),a.Va=b))},lookup(){P.rb||(P.rb=new O(44),P.rb.stack="<generic error, no stack>");throw P.rb;
+ },lb(a,b,d,c){return P.createNode(a,b,d,c)},rename(a,b,d){try{var c=rb(b,d)}catch(g){}if(c&&Q(a.mode))for(var e in c.Ta)throw new O(55);delete a.parent.Ta[a.name];b.Ta[d]=a;a.name=d;b.ctime=b.mtime=a.parent.ctime=a.parent.mtime=Date.now()},unlink(a,b){delete a.Ta[b];a.ctime=a.mtime=Date.now()},rmdir(a,b){var d=rb(a,b),c;for(c in d.Ta)throw new O(55);delete a.Ta[b];a.ctime=a.mtime=Date.now()},readdir(a){return[".","..",...Object.keys(a.Ta)]},symlink(a,b,d){a=P.createNode(a,b,41471,0);a.link=d;return a},
+-readlink(a){if((a.mode&61440)!==40960)throw new O(28);return a.link}},Pa:{read(a,b,d,c,e){if(e>=a.node.Va)return 0;c=Math.min(a.node.Va-e,c);b.set(a.node.Ta.subarray(e,e+c),d);return c},write(a,b,d,c,e,g){b.buffer===u.buffer&&(g=!1);if(!c)return 0;a=a.node;a.mtime=a.ctime=Date.now();if(g)a.Ta=b.subarray(d,d+c),a.Va=c;else if(a.Va||e){g=e+c;var n=a.Ta.length;n>=g||(g=Math.max(g,n*(n<1048576?2:1.125)>>>0),n&&(g=Math.max(g,256)),n=a.Ta.subarray(0,a.Va),a.Ta=new Uint8Array(g),a.Ta.set(n));a.Ta.set(b.subarray(d,
++readlink(a){if((a.mode&61440)!==40960)throw new O(28);return a.link}},Pa:{read(a,b,d,c,e){if(e>=a.node.Va)return 0;c=Math.min(a.node.Va-e,c);b.set(a.node.Ta.subarray(e,e+c),d);return c},write(a,b,d,c,e,g){b.buffer===u.buffer&&(g=!1);if(!c)return 0;a=a.node;a.mtime=a.ctime=Date.now();if(g)a.Ta=b.subarray(d,d+c),a.Va=c;else if(a.Va||e){g=e+c;var n=a.Ta.length;n>=g||(g=Math.max(g,n*(n<1048576?2:1.125)>>>0),n&&(g=Math.max(g,256)),(a.Ta.byteOffset===0&&a.Ta.buffer.resizable&&g<=a.Ta.buffer.maxByteLength?(a.Ta.buffer.resize(g),a.Ta=new Uint8Array(a.Ta.buffer)):(n=a.Ta.subarray(0,a.Va),a.Ta=new Uint8Array(g),a.Ta.set(n))));a.Ta.set(b.subarray(d,
+ d+c),e);a.Va=Math.max(a.Va,e+c)}else a.Ta=b.slice(d,d+c),a.Va=c;return c},Ya(a,b,d){d===1?b+=a.position:d===2&&(a.node.mode&61440)===32768&&(b+=a.node.Va);if(b<0)throw new O(28);return b},mb(a,b,d,c,e){if((a.node.mode&61440)!==32768)throw new O(43);a=a.node.Ta;if(e&2||a.buffer!==u.buffer){e=!0;c=Math.ceil(b/65536)*65536;var g=sb(65536,c);g&&H.fill(0,g,g+c);c=g;if(!c)throw new O(48);if(a){if(d>0||d+b<a.length)a.subarray?a=a.subarray(d,d+b):a=Array.prototype.slice.call(a,d,d+b);u.set(a,c)}}else e=!1,
+ c=a.byteOffset;return{ec:c,Lb:e}},nb(a,b,d,c){P.Pa.write(a,b,0,c,d,!1);return 0}}},wb=(a,b)=>{var d=0;a&&(d|=365);b&&(d|=146);return d},Cb=null,Db={},Eb=[],Fb=1,R=[],Gb=!1,Hb=!0,Ib={},O=class{name="ErrnoError";constructor(a){this.Ra=a}},Jb=class{shared={};node=null;get flags(){return this.shared.flags}set flags(a){this.shared.flags=a}get position(){return this.shared.position}set position(a){this.shared.position=a}},Kb=class{Qa={};Pa={};gb=null;listeners=null;zb=0;constructor(a,b,d,c){a||=this;this.parent=
+ a;this.bb=a.bb;this.id=Fb++;this.name=b;this.mode=d;this.rdev=c;this.atime=this.mtime=this.ctime=Date.now()}get read(){return(this.mode&365)===365}set read(a){a?this.mode|=365:this.mode&=-366}get write(){return(this.mode&146)===146}set write(a){a?this.mode|=146:this.mode&=-147}dc(){if(this.listeners){var a;for(b of this.listeners)b.exclusive?(a||=[]).push(b):b.Qb(32);if(a){var b=(this.zb||0)%a.length;this.zb=b+1;a[b].Qb(32)}}}};
 @@ -128,9 +128,9 @@
  function fc(a,b,d=438){if(a==="")throw new O(44);if(typeof b=="string"){var c={r:0,"r+":2,w:577,"w+":578,a:1089,"a+":1090}[b];if(typeof c=="undefined")throw Error(`Unknown file open mode: ${b}`);b=c}d=b&64?d&4095|32768:0;if(typeof a=="object")c=a;else{var e=a.endsWith("/");a=C(a,{fb:!(b&131072),cc:!0});c=a.node;a=a.path}var g=!1;if(b&64)if(c){if(b&128)throw new O(20);}else{if(e)throw new O(31);c=Wb(a,d|511,0);g=!0}if(!c)throw new O(44);(c.mode&61440)===8192&&(b&=-513);if(b&65536&&!Q(c.mode))throw new O(54);
  if(!g&&(c?(c.mode&61440)===40960?e=32:(e=["r","w","rw"][b&3],b&512&&(e+="w"),e=Q(c.mode)&&(e!=="r"||b&576)?31:Ob(c,e)):e=44,e))throw new O(e);b&512&&!g&&(e=c,e=typeof e=="string"?C(e,{fb:!0}).node:e,dc(null,e,0));b&=-131713;e=Sb({node:c,path:Lb(c),flags:b,seekable:!0,position:0,Pa:c.Pa,fc:[],error:!1});e.Pa.open&&e.Pa.open(e);g&&cc(c,d&511);!k.logReadFiles||b&1||a in Ib||(Ib[a]=1,E(`read file: ${a}`));return e}
