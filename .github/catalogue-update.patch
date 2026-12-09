@@ -960,10 +960,2010 @@ diff --git a/perde-daily/public/perde-app.js b/perde-daily/public/perde-app.js
 +    perdeExactFiltered={total:progress.sourceTotal,eligible:counted,completeSource:true};
 +    window.PerdeMembership?.publish(perdeMembershipParams(f),counted);
 +   }else for(const id of perdeCurrentEligibleIds())counted.add(id);
-+   discoveryEligible[Truncated]
-diff --git a/perde-daily/src/maintenance.mjs b/perde-daily/src/maintenance.mjs
---- a/perde-daily/src/maintenance.mjs
-+++ b/perde-daily/src/maintenance.mjs
-@@ -45,1 +45,2 @@
-   } catch(error) {
-+    console.error('perde_maintenance_failed',JSON.stringify({name:error?.name||'Error',message:String(error?.message||error).split(env.TMDB_API_KEY||'__no_tmdb_key__').join('[redacted]').slice(0,500)}));
++   discoveryEligibleMarks=counted;
++   perdeCountCache.set(key,{at:Date.now(),eligible:new Set(counted),total:progress.sourceTotal,completeSource:scan});
++   while(perdeCountCache.size>8)perdeCountCache.delete(perdeCountCache.keys().next().value);
++   perdeSaveCountMemo(key,perdeCountCache.get(key));
++   perdeCountCheckpoint=null;
++   render(true);
++   return;
++  }
++  progress.cursor=String(data.next_count_cursor);
++  $('#count').textContent='Tam sayı hesaplanıyor…'+countProgress;
++ }
+ };
+ 
+ const perdeCountRemaining=function remainingFromEligible(total, eligible, excluded, known = []) {
+diff --git a/perde-daily/scripts/chronology_index.py b/perde-daily/scripts/chronology_index.py
+new file mode 100644
+--- /dev/null
++++ b/perde-daily/scripts/chronology_index.py
+@@ -0,0 +1,50 @@
++"""Build a small, resumable prefix of the public TMDB film chronology."""
++from datetime import date, timedelta
++
++START = '1800-01-01'
++LIMIT = 12
++FIELDS = ('id','title','original_title','release_date','poster_path','genre_ids',
++          'adult','popularity','vote_average','vote_count','original_language','overview')
++
++def extend_index(client, previous, day, limit=LIMIT, *, include_adult=False):
++    state = dict(previous or {'version':1,'start':START,'bound':START,'page':1,'rows':[]})
++    if state.get('day') != day:
++        state.update(day=day, attempts=0, paused=False)
++    if state.get('paused') or state.get('finished'):
++        return state
++    rows = {row['id']:row for row in state['rows']}
++    while state['attempts'] < limit and len(rows) < 25000:
++        bound, page = state['bound'], state['page']
++        # Narrow the source window enough to stay below TMDB's page limit.
++        year = int(bound[:4])
++        end = f'{1899 if year < 1900 else year}-12-31'
++        state['attempts'] += 1
++        try:
++            data = client.get('discover/movie',{'include_adult':str(include_adult).lower(),'sort_by':'primary_release_date.asc',
++                'primary_release_date.gte':bound,'primary_release_date.lte':end,'page':page},attempts=1)
++            raw = data['results']
++            dates = [item.get('release_date','') for item in raw]
++            if not isinstance(raw,list) or dates != sorted(dates) or any(
++                not bound <= value <= end or date.fromisoformat(value).isoformat()!=value for value in dates):
++                raise ValueError('Invalid chronology response')
++            if dates and state.get('through') and dates[0] < state['through']:
++                raise ValueError('Source chronology changed between pages')
++            if include_adult and any(type(item.get('adult')) is not bool for item in raw):
++                raise ValueError('Missing adult classification')
++            total_pages=int(data['total_pages'])
++            if page==500 and total_pages>=500:
++                raise ValueError('Date range exceeded source page limit')
++            for item in raw:
++                rows[item['id']]={key:item[key] for key in FIELDS if key in item}
++            if page >= total_pages or not raw:
++                state.update(bound=(date.fromisoformat(end)+timedelta(days=1)).isoformat(),
++                    page=1,through=end)
++            else:
++                state.update(page=page+1,through=dates[-1])
++        except (RuntimeError, ValueError, KeyError, TypeError):
++            state['paused']=True
++            break
++    state['rows'] = sorted(rows.values(),key=lambda row:(row['release_date'],row['id']))
++    if include_adult:
++        state['includes_adult'] = True
++    return state
+diff --git a/perde-daily/scripts/daily_catalog.py b/perde-daily/scripts/daily_catalog.py
+--- a/perde-daily/scripts/daily_catalog.py
++++ b/perde-daily/scripts/daily_catalog.py
+@@ -1,5 +1,5 @@
+ """Build public TMDB title indexes and IMDb buckets; never read personal D1 data."""
+-import argparse,csv,datetime as dt,gzip,hashlib,json,math,os,pathlib,struct,urllib.request
++import argparse,csv,datetime as dt,gzip,hashlib,json,math,os,pathlib,struct,urllib.error,urllib.request
+ 
+ def write_json(path,value):
+     path.parent.mkdir(parents=True,exist_ok=True)
+@@ -14,6 +14,30 @@
+         while chunk:=response.read(1024*1024):
+             output.write(chunk);digest.update(chunk)
+     return {'url':url,'sha256':digest.hexdigest(),'last_modified':modified}
++
++def download_tmdb_exports(date,work):
++    kinds=[('movie','movie'),('tv','tv_series')]
++    for offset in range(2):
++        candidate=date-dt.timedelta(days=offset)
++        stamp=candidate.strftime('%m_%d_%Y')
++        downloads={}
++        try:
++            # The two adult exports may appear later. Check them before
++            # downloading the larger standard exports for an incomplete day.
++            for adult in (True,False):
++                for media_type,name in kinds:
++                    filename=('adult_' if adult else '')+name+'_ids_'+stamp+'.json.gz'
++                    path=work/filename
++                    details=download('https://files.tmdb.org/p/exports/'+filename,path)
++                    downloads[media_type,adult]=(path,details)
++        except urllib.error.HTTPError as error:
++            if offset or error.code not in (403,404):
++                raise
++            print(f'TMDB exports for {candidate} incomplete (HTTP {error.code}); trying the previous complete day.',flush=True)
++            continue
++        inputs=[(media_type,adult,downloads[media_type,adult][0])
++                for media_type,_ in kinds for adult in (False,True)]
++        return candidate.isoformat(),inputs,[downloads[media_type,adult][1] for media_type,adult,_ in inputs]
+ 
+ def build_catalogue(inputs,output,snapshot,minimum=1_000_000, supplements=None):
+     by_id={}
+@@ -75,19 +99,15 @@
+     source=refresh_source(source_path)
+     supplements=supplemental_entries(source)
+     write_supplemental_search(args.output/'catalogue',supplements)
+-    date=dt.date.fromisoformat(args.date);stamp=date.strftime('%m_%d_%Y');sources=[];inputs=[]
+-    for media_type,name in [('movie','movie'),('tv','tv_series')]:
+-        for adult in [False,True]:
+-            filename=('adult_' if adult else '')+name+'_ids_'+stamp+'.json.gz';path=args.work/filename
+-            sources.append(download('https://files.tmdb.org/p/exports/'+filename,path));inputs.append((media_type,adult,path))
++    catalogue_date,inputs,sources=download_tmdb_exports(dt.date.fromisoformat(args.date),args.work)
+     ratings=args.work/'title.ratings.tsv.gz';sources.append(download('https://datasets.imdbws.com/title.ratings.tsv.gz',ratings))
+     from official_catalogue import entries
+-    catalogue=build_catalogue(inputs,args.output/'catalogue',args.date,supplements=list({entry['item_id']:entry for entry in [*entries(),*catalogue_entries(source)]}.values()));imdb=build_imdb(ratings,args.output/'imdb',args.date)
++    catalogue=build_catalogue(inputs,args.output/'catalogue',catalogue_date,supplements=list({entry['item_id']:entry for entry in [*entries(),*catalogue_entries(source)]}.values()));imdb=build_imdb(ratings,args.output/'imdb',args.date)
+     checkpoint=pathlib.Path('status/latest-public-snapshot.json')
+     if checkpoint.exists():
+         previous=json.loads(checkpoint.read_text(encoding='utf-8'))
+         if catalogue['total']<previous.get('catalogue_total',0)*0.95 or imdb['count']<previous.get('imdb_count',0)*0.95:raise ValueError('Unexpected snapshot shrink; refusing publication')
+-    write_json(args.output/'daily-status.json',{'execution_origin':'github_actions' if os.getenv('GITHUB_ACTIONS')=='true' else 'local_manual','built_at':dt.datetime.now(dt.timezone.utc).isoformat(),'catalogue_date':args.date,'catalogue_total':catalogue['total'],'imdb_count':imdb['count'],'sources':sources,'personal_data_accessed':False})
++    write_json(args.output/'daily-status.json',{'execution_origin':'github_actions' if os.getenv('GITHUB_ACTIONS')=='true' else 'local_manual','built_at':dt.datetime.now(dt.timezone.utc).isoformat(),'catalogue_date':catalogue_date,'catalogue_total':catalogue['total'],'imdb_count':imdb['count'],'sources':sources,'personal_data_accessed':False})
+     print(json.dumps({'catalogue_total':catalogue['total'],'imdb_count':imdb['count'],'personal_data_accessed':False}))
+ 
+ if __name__=='__main__':main()
+diff --git a/perde-daily/scripts/daily_client.mjs b/perde-daily/scripts/daily_client.mjs
+--- a/perde-daily/scripts/daily_client.mjs
++++ b/perde-daily/scripts/daily_client.mjs
+@@ -1,7 +1,7 @@
+ import fs from 'node:fs/promises';import {fileURLToPath} from 'node:url';const root=fileURLToPath(new URL('../',import.meta.url));const vendor=(await fs.readFile(root+'vendor/application.mjs','utf8')).replace('import * as workers from '+String.fromCharCode(34)+'cloudflare:workers'+String.fromCharCode(34)+';', 'const workers={env:{}};').replace('import * as cloudflare_workers_star from '+String.fromCharCode(34)+'cloudflare:workers'+String.fromCharCode(34)+';', 'const cloudflare_workers_star={};');const {default:application}=await import('data:text/javascript;base64,'+Buffer.from(vendor).toString('base64'));import {issue,COOKIE} from '../src/auth.mjs';
+ const account={id:'build-only',email:'build@example.invalid',keyHash:'0'.repeat(64),version:1},env={PERDE_SESSION_SECRET:'build-only-not-a-real-secret-'.repeat(3),PERDE_ACCOUNTS_JSON:JSON.stringify([account]),ASSETS:{async fetch(req){const u=new URL(typeof req==='string'?req:req.url);try{return new Response(await fs.readFile(root+'public'+u.pathname),{headers:{'Content-Type':u.pathname.endsWith('.js')?'application/javascript':'text/html'}})}catch{return new Response('',{status:404})}}}};
+ const cookie=COOKIE+'='+await issue(account,env.PERDE_SESSION_SECRET),ctx={waitUntil(){}};
+-for(const [path,out]of [['/',root+'public/index.html'],['/app.js',root+'public/perde-app.js']]){const r=await application.fetch(new Request('https://build.invalid'+path,{headers:{Cookie:cookie}}),env,ctx);if(!r.ok)throw Error('Build failed '+path+' '+r.status);let text=await r.text();if(path==='/')text=text.replaceAll('aynı ChatGPT hesabını kullan','aynı Perde giriş anahtarını kullan');if(path==='/'&&!text.includes('id="grid"'))throw Error('Expected full application shell');if(text.includes(account.email)||text.includes(env.PERDE_SESSION_SECRET))throw Error('Build identity must not appear in assets');await fs.writeFile(out,text);console.log('Prepared static application asset',out,text.length)}
++for(const [path,out]of [['/',root+'public/index.html']]){const r=await application.fetch(new Request('https://build.invalid'+path,{headers:{Cookie:cookie}}),env,ctx);if(!r.ok)throw Error('Build failed '+path+' '+r.status);let text=await r.text();if(path==='/')text=text.replaceAll('aynı ChatGPT hesabını kullan','aynı Perde giriş anahtarını kullan');if(path==='/'&&!text.includes('id="grid"'))throw Error('Expected full application shell');if(text.includes(account.email)||text.includes(env.PERDE_SESSION_SECRET))throw Error('Build identity must not appear in assets');await fs.writeFile(out,text);console.log('Prepared static application asset',out,text.length)}
+ 
+ 
+ 
+diff --git a/perde-daily/scripts/daily_platforms.py b/perde-daily/scripts/daily_platforms.py
+--- a/perde-daily/scripts/daily_platforms.py
++++ b/perde-daily/scripts/daily_platforms.py
+@@ -5,6 +5,7 @@
+ sys.path.insert(0,str(pathlib.Path(__file__).parent))
+ from official_catalogue import entries, refresh_official
+ from availability_source import item_id,merge_availability,write_supplemental_search,normalized
++from chronology_index import extend_index
+ 
+ KINDS=('flatrate','free','ads','rent','buy')
+ METADATA_AUDIT_LIMIT=24
+@@ -30,15 +31,21 @@
+         raise RuntimeError('TMDB retries exhausted on '+path)
+ 
+ def public_json(url,missing=False):
+-    try:
+-        with urllib.request.urlopen(urllib.request.Request(url,headers={'User-Agent':'PerdePersonalArchive/1.0'}),timeout=90) as r:
+-            if 'application/json' not in r.headers.get('Content-Type',''):
+-                if missing:return None
+-                raise ValueError('Expected a public JSON snapshot')
+-            return json.load(r)
+-    except urllib.error.HTTPError as e:
+-        if e.code==404 and missing:return None
+-        raise RuntimeError('Public snapshot HTTP '+str(e.code)) from None
++    request=urllib.request.Request(url,headers={'User-Agent':'PerdePersonalArchive/1.0'})
++    for attempt in range(3):
++        try:
++            with urllib.request.urlopen(request,timeout=30) as r:
++                if 'application/json' not in r.headers.get('Content-Type',''):
++                    if missing:return None
++                    raise ValueError('Expected a public JSON snapshot')
++                return json.load(r)
++        except urllib.error.HTTPError as error:
++            if error.code==404 and missing:return None
++            if error.code not in (429,500,502,503,504) or attempt==2:
++                raise RuntimeError('Public snapshot HTTP '+str(error.code)) from None
++        except (urllib.error.URLError,TimeoutError):
++            if attempt==2:raise
++        time.sleep(2**attempt)
+ 
+ def write_json(path,value):
+     path.parent.mkdir(parents=True,exist_ok=True);path.write_text(json.dumps(value,ensure_ascii=False,separators=(',',':')),encoding='utf-8')
+@@ -135,13 +142,13 @@
+             issues.add('episodes')
+     return issues
+ 
+-def audit_metadata(records, client, *, now=None):
++def audit_metadata(records, client, *, now=None, limit=METADATA_AUDIT_LIMIT):
+     now=time.time() if now is None else now
+     day=int(now//86400)
+     attempts_today=[row for row in records.values()
+                     if row.get('metadata_audit_at',-86400)//86400==day]
+     used=len(attempts_today)
+-    stats=dict(candidates=0,attempts=0,corrected=0,unconfirmed=0,paused=False,daily_limit=METADATA_AUDIT_LIMIT)
++    stats=dict(candidates=0,attempts=0,corrected=0,unconfirmed=0,paused=False,daily_limit=limit)
+     candidates=[]
+     for item,row in records.items():
+         kind,number=item.split('-')
+@@ -156,7 +163,7 @@
+     if any(row.get('metadata_audit_paused') for row in attempts_today):
+         stats['paused']=True
+         return stats
+-    for _,_,_,item,kind,number,flags in sorted(candidates)[:max(0,METADATA_AUDIT_LIMIT-used)]:
++    for _,_,_,item,kind,number,flags in sorted(candidates)[:max(0,limit-used)]:
+         row=records[item]
+         stats['attempts']+=1
+         row['metadata_audit_at']=int(now)
+@@ -323,7 +330,16 @@
+     for kind in ['movie','tv']:providers.extend(client.get('watch/providers/'+kind,{'language':'en-US','watch_region':'TR'}).get('results',[]))
+     stats['direct_availability']=merge_availability(records,source,providers)
+     refresh_official(records)
+-    stats['metadata_audit']=audit_metadata(records,Client(key,rate=2))
++    slow_client=Client(key,rate=2)
++    metadata_used=sum(r.get('metadata_audit_at',-86400)//86400==int(time.time()//86400) for r in records.values())
++    legacy_chronology=public_json(base+'/platform-snapshots/film-chronology.json',missing=True)
++    if legacy_chronology:
++        write_json(args.output/'film-chronology.json',legacy_chronology)
++    chronology=extend_index(slow_client,public_json(base+'/platform-snapshots/film-chronology-inclusive.json',missing=True),today,
++                            limit=max(0,min(12,METADATA_AUDIT_LIMIT-metadata_used)),include_adult=True)
++    write_json(args.output/'film-chronology-inclusive.json',chronology)
++    stats['chronology']={key:chronology.get(key) for key in ('through','attempts','paused')}
++    stats['metadata_audit']=audit_metadata(records,slow_client,limit=METADATA_AUDIT_LIMIT-chronology.get('attempts',0))
+     write_supplemental_search(args.catalogue,[{'item_id':item,'detail':r['detail']} for item,r in records.items() if r.get('detail') and (r['detail'].get('source_only') or int(item.split('-')[1])>=64_000_000)])
+     manifest=build(records,args.output,dt.datetime.now(dt.timezone.utc).date().isoformat(),previous,stats,new_ids,started,args.catalogue.parent/'imdb')
+     if source['titles']:(args.output/'direct-availability.json.gz').write_bytes(gzip.compress(json.dumps(source,ensure_ascii=False).encode('utf-8')))
+diff --git a/perde-daily/src/chronology-index.mjs b/perde-daily/src/chronology-index.mjs
+new file mode 100644
+--- /dev/null
++++ b/perde-daily/src/chronology-index.mjs
+@@ -0,0 +1,66 @@
++import {ARCHIVE} from './database.mjs';
++
++const memo=new WeakMap();
++const unsupported=['with_genres','without_genres','with_origin_country','with_original_language',
++ 'vote_count.gte','with_runtime.gte','with_runtime.lte','providers','with_watch_providers'];
++
++async function loadIndex(assets,name){
++ let indexes=memo.get(assets);
++ if(!indexes){indexes=new Map();memo.set(assets,indexes);}
++ if(indexes.has(name))return indexes.get(name);
++ const response=await assets.fetch(new Request('https://assets.invalid/platform-snapshots/'+name+'.json'));
++ const entry=response.ok?await response.json():null;
++ const valid=entry?.version===1&&entry.through&&Array.isArray(entry.rows)?entry:null;
++ indexes.set(name,valid);
++ return valid;
++}
++
++export async function indexedChronology(request,env,continueScan){
++ const params=new URL(request.url).searchParams;
++ if(params.get('path')!=='discover/movie'||params.get('sort_by')!=='primary_release_date.asc'||
++    unsupported.some(key=>params.get(key))||
++    params.get('language')&&params.get('language')!=='tr-TR')return continueScan();
++ const raw=params.get('perde_cursor');
++ let cursor=null,index;
++ const adult=params.get('include_adult')==='true';
++ try{
++  if(raw){cursor=JSON.parse(raw);if(cursor.type!=='indexed-chronology')return continueScan();}
++  if(!raw&&params.get('perde_saved_cursor'))return continueScan();
++  const inclusive=await loadIndex(env.ASSETS,'film-chronology-inclusive');
++  index=inclusive?.includes_adult===true?inclusive:null;
++  if(!adult){
++   const legacy=await loadIndex(env.ASSETS,'film-chronology');
++   if(legacy&&(!index||legacy.through>index.through))index=legacy;
++  }
++  if(!index)return continueScan();
++ }catch{return continueScan();}
++ const signature=[params.get('primary_release_date.gte'),params.get('primary_release_date.lte'),
++  params.get('primary_release_year'),params.get('perde_hide_watched'),adult,index.through].join('|');
++ const offset=cursor?.signature===signature&&Number.isSafeInteger(cursor.offset)&&cursor.offset>=0?cursor.offset:0;
++ const year=params.get('primary_release_year');
++ let min=params.get('primary_release_date.gte')||index.start,max=params.get('primary_release_date.lte')||'9999-12-31';
++ if(year){if(min<year+'-01-01')min=year+'-01-01';if(max>year+'-12-31')max=year+'-12-31';}
++ if(min<index.start||min>=index.through)return continueScan();
++ const rows=index.rows.filter(row=>(adult||!row.adult)&&row.release_date>=min&&row.release_date<=max&&row.release_date<index.through&&(!year||row.release_date.startsWith(year+'-')));
++ const visible=[];
++ let next=offset;
++ // A single indexed match lookup avoids a cloud database request per title.
++ if(offset<rows.length){
++  const end=Math.min(rows.length,offset+4000);
++  const ids=rows.slice(offset,end).map(row=>'movie-'+row.id);
++  const {results}=await env.DB.prepare("SELECT item_id FROM marks WHERE user_id=? AND active=1 AND (kind='hidden' OR(kind='watched' AND ?=1)) AND item_id IN(SELECT value FROM json_each(?))")
++   .bind(ARCHIVE,params.get('perde_hide_watched')==='1'?1:0,JSON.stringify(ids)).all();
++  const hidden=new Set(results.map(row=>row.item_id));
++  while(next<end&&visible.length<20){
++   const row=rows[next++];
++   if(!hidden.has('movie-'+row.id))visible.push({...row,media_type:'movie'});
++  }
++ }
++ const complete=max<index.through;
++ if(!visible.length&&!complete&&next>=rows.length)return continueScan(index.through);
++ const more=next<rows.length||!complete;
++ const page=Number(params.get('page'))||1;
++ return Response.json({results:visible,page,total_results:complete?rows.length:null,total_pages:more?500:page,
++  count_pending:!complete,perde_has_more:more,perde_cursor:more?JSON.stringify({type:'indexed-chronology',offset:next,signature}):null},
++  {headers:{'Cache-Control':'private,no-store'}});
++}
+diff --git a/perde-daily/src/durable-journal.mjs b/perde-daily/src/durable-journal.mjs
+--- a/perde-daily/src/durable-journal.mjs
++++ b/perde-daily/src/durable-journal.mjs
+@@ -7,6 +7,19 @@
+  exec('CREATE TABLE IF NOT EXISTS perde_durable_journal(id TEXT PRIMARY KEY,metadata TEXT NOT NULL,parts INTEGER NOT NULL,legacy INTEGER NOT NULL DEFAULT 0) WITHOUT ROWID');
+  exec('CREATE TABLE IF NOT EXISTS perde_durable_journal_parts(id TEXT NOT NULL,part INTEGER NOT NULL,data BLOB NOT NULL,PRIMARY KEY(id,part)) WITHOUT ROWID');
+  exec('CREATE TABLE IF NOT EXISTS perde_durable_journal_state(id TEXT PRIMARY KEY,started_at INTEGER NOT NULL,last_scan INTEGER NOT NULL) WITHOUT ROWID');
++ // Track insert order independently of update timestamps, including late legacy imports.
++ exec('CREATE TABLE IF NOT EXISTS perde_journal_sequence(seq INTEGER PRIMARY KEY AUTOINCREMENT,id TEXT UNIQUE NOT NULL)');
++ exec('CREATE TABLE IF NOT EXISTS perde_journal_epoch(id INTEGER PRIMARY KEY, token TEXT NOT NULL)');
++ exec('INSERT OR IGNORE INTO perde_journal_epoch VALUES(1,?)',crypto.randomUUID());
++ exec('CREATE TRIGGER IF NOT EXISTS perde_journal_sequence_insert AFTER INSERT ON perde_durable_journal BEGIN INSERT INTO perde_journal_sequence(id) VALUES(new.id); END');
++ exec('CREATE TRIGGER IF NOT EXISTS perde_journal_sequence_delete AFTER DELETE ON perde_durable_journal BEGIN DELETE FROM perde_journal_sequence WHERE id=old.id; END');
++ const epoch=exec('SELECT token FROM perde_journal_epoch WHERE id=1')[0].token;
++ function latestSequence(){return Number(exec("SELECT seq FROM sqlite_sequence WHERE name='perde_journal_sequence'")[0]?.seq||0)}
++ async function replayWindow(previous){
++  await legacy();
++  const through=latestSequence();
++  return {epoch,through,after:previous?.epoch===epoch&&Number.isSafeInteger(previous.through)&&previous.through>=0&&previous.through<=through?previous.through:null};
++ }
+  let scanning;
+  async function legacy(){
+   if(scanning)return scanning;
+@@ -36,10 +49,21 @@
+    exec('DELETE FROM perde_durable_journal_parts WHERE id=?',key);
+    for(let part=0;part<count;part++){const data=bytes.slice(part*chunkSize,(part+1)*chunkSize);exec('INSERT INTO perde_durable_journal_parts VALUES(?,?,?)',key,part,data.buffer)}
+   });stats.puts++;
++  const seq=exec('SELECT seq FROM perde_journal_sequence WHERE id=?',key)[0]?.seq;
++  return {epoch,through:Number(seq)};
+  }
+  async function list(options={}){
+   if(options.prefix!==prefix)return kv.list(options);
+-  await legacy();const after=options.cursor?JSON.parse(options.cursor).sqlJournalAfter:'',limit=Math.min(1000,Math.max(1,options.limit||1000));
++  const window=options.replayWindow;
++  if(window&&window.epoch===epoch&&window.after!==null){
++   const first=options.cursor?JSON.parse(options.cursor).sequenceAfter:window.after;
++   const limit=Math.min(1000,Math.max(1,options.limit||1000));
++   if(!Number.isSafeInteger(first)||first<window.after||first>window.through)throw Error('invalid_durable_journal_cursor');
++   const rows=exec('SELECT q.seq,j.id,j.metadata FROM perde_journal_sequence q JOIN perde_durable_journal j ON j.id=q.id WHERE q.seq>? AND q.seq<=? ORDER BY q.seq LIMIT ?',first,window.through,limit+1);
++   const keys=rows.slice(0,limit).map(r=>({name:r.id,metadata:JSON.parse(r.metadata)})),more=rows.length>limit;
++   return {keys,list_complete:!more,...(more?{cursor:JSON.stringify({sequenceAfter:rows[limit-1].seq})}:{})};
++  }
++  if(!window)await legacy();const after=options.cursor?JSON.parse(options.cursor).sqlJournalAfter:'',limit=Math.min(1000,Math.max(1,options.limit||1000));
+   if(typeof after!=='string')throw Error('invalid_durable_journal_cursor');
+   const rows=exec('SELECT id,metadata FROM perde_durable_journal WHERE id>? ORDER BY id LIMIT ?',after,limit+1),more=rows.length>limit,keys=rows.slice(0,limit).map(r=>({name:r.id,metadata:JSON.parse(r.metadata)}));
+   return{keys,list_complete:!more,...(more?{cursor:JSON.stringify({sqlJournalAfter:keys.at(-1).name})}:{})};
+@@ -49,5 +73,5 @@
+   // Legacy KV objects remain as recovery material. Only the SQL index expires.
+   storage.transactionSync(()=>{exec('DELETE FROM perde_durable_journal_parts WHERE id=?',key);exec('DELETE FROM perde_durable_journal WHERE id=?',key)});
+  }
+- return{get,getWithMetadata:(...args)=>kv.getWithMetadata(...args),put,list,delete:remove,stats};
++ return{get,getWithMetadata:(...args)=>kv.getWithMetadata(...args),put,list,replayWindow,delete:remove,stats};
+ }
+diff --git a/perde-daily/src/memory-sql.mjs b/perde-daily/src/memory-sql.mjs
+--- a/perde-daily/src/memory-sql.mjs
++++ b/perde-daily/src/memory-sql.mjs
+@@ -2,25 +2,47 @@
+ const privateWrite=sql=>/^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql)&&/\b(marks|personal_ratings|user_preferences|platform_corrections|account_bootstrap)\b/i.test(sql);
+ export function memoryDatabase(namespace,initSQL,wasm,onReplay=()=>{}){
+  const stream=bytes=>new ReadableStream({start(controller){controller.enqueue(bytes);controller.close()}});
+- let db,queue=Promise.resolve(),lastSave=0,journals=[],nextScan=Infinity,recheckUntil=0,scanning;const stats={snapshotLoads:0,snapshotWrites:0,journalWrites:0,journalReplayed:0,loadedRevision:'initial'};
++ let db,queue=Promise.resolve(),lastSave=0,journals=[],nextScan=Infinity,recheckUntil=0,scanning,journalCoverage;const stats={snapshotLoads:0,snapshotWrites:0,journalWrites:0,journalReplayed:0,loadedRevision:'initial'};
+  function guarded(sql){const table=/^\s*INSERT(?:\s+OR\s+\w+)?\s+INTO\s+(marks|personal_ratings|user_preferences|platform_corrections)\b/i.exec(sql)?.[1],update=sql.search(/DO UPDATE SET/i);return table&&update>=0&&!/\bWHERE\b/i.test(sql.slice(update))?sql+' WHERE excluded.updated_at>='+table+'.updated_at':sql}
+  async function openSnapshot(){
+-  const entry=namespace.getWithMetadata?await namespace.getWithMetadata('archive.sqlite.b64gz',{type:'text',cacheTtl:30}):{value:await namespace.get('archive.sqlite.b64gz')},encoded=entry.value;if(!encoded)throw Error('Özel arşiv dosyası bulunamadı.');lastSave=entry.metadata?.checkpointAt||0;stats.loadedRevision=entry.metadata?.revision||'initial';
+-  const bytes=await new Response(stream(Buffer.from(encoded,'base64')).pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
++  const entry=namespace.getWithMetadata?await namespace.getWithMetadata('archive.sqlite.b64gz',{type:'text',cacheTtl:30}):{value:await namespace.get('archive.sqlite.b64gz')},encoded=entry.value;if(!encoded)throw Error('Özel arşiv dosyası bulunamadı.');lastSave=entry.metadata?.checkpointAt||0;stats.loadedRevision=entry.metadata?.revision||'initial';journalCoverage=entry.metadata?.journalCoverage;
++  const compressed=Buffer.from(encoded,'base64');
++  if(compressed.length<18)throw Error('archive_snapshot_invalid');
++  // Checkpoints are written as a single gzip member. Its footer records the
++  // original byte count so decompression can write straight into the file image.
++  const bytes=new Uint8Array(compressed.readUInt32LE(compressed.length-4));
++  const reader=stream(compressed).pipeThrough(new DecompressionStream('gzip')).getReader();
++  let offset=0;
++  try{
++   for(;;){
++    const {done,value}=await reader.read();
++    if(done)break;
++    if(offset+value.length>bytes.length)throw Error('archive_snapshot_invalid');
++    bytes.set(value,offset);offset+=value.length;
++   }
++   if(offset!==bytes.length||offset<100)throw Error('archive_snapshot_invalid');
++  }finally{await reader.cancel();reader.releaseLock();}
+   const SQL=await initSQL({instantiateWasm(imports,receive){const instance=new WebAssembly.Instance(wasm,imports);receive(instance);return instance.exports}});
+-  return new SQL.Database(new Uint8Array(bytes));
++  // Transfer the decompressed image to MEMFS instead of copying the full archive.
++  return new SQL.Database(bytes,true);
+  }
+  const ready=(async()=>{
+   db=await openSnapshot();
+-  db.run('PRAGMA cache_size=-1024;CREATE INDEX IF NOT EXISTS marks_user_active_item ON marks(user_id,active,item_id,kind);CREATE INDEX IF NOT EXISTS marks_user_updated ON marks(user_id,updated_at);CREATE TABLE IF NOT EXISTS archive_applied_ops(id TEXT PRIMARY KEY,created_at INTEGER NOT NULL) WITHOUT ROWID;');stats.snapshotLoads++;
++  db.run('PRAGMA journal_mode=DELETE;PRAGMA cache_size=-1024;CREATE INDEX IF NOT EXISTS marks_user_active_item ON marks(user_id,active,item_id,kind);CREATE INDEX IF NOT EXISTS marks_user_updated ON marks(user_id,updated_at);CREATE TABLE IF NOT EXISTS archive_applied_ops(id TEXT PRIMARY KEY,created_at INTEGER NOT NULL) WITHOUT ROWID;');stats.snapshotLoads++;
+   recheckUntil=Date.now()+120000;await reconcile(true);
+  })();
+  async function reconcile(force=false){if(!namespace.list||!force&&Date.now()<nextScan)return;if(scanning)return scanning;
+-  scanning=(async()=>{journals=[];let cursor;do{const page=await namespace.list({prefix:'journal/',limit:1000,...(cursor?{cursor}:{})});journals.push(...page.keys);cursor=page.list_complete?null:page.cursor}while(cursor);
+-   const missing=journals.filter(k=>!run('SELECT id FROM archive_applied_ops WHERE id=?',[k.name]).results.length);
++  scanning=(async()=>{
++   const window=await namespace.replayWindow?.(journalCoverage);
++   if(!window||window.after===null)journals=[];
++   const incoming=[];let cursor;
++   do{const page=await namespace.list({prefix:'journal/',limit:1000,...(cursor?{cursor}:{}),...(window?{replayWindow:window}:{})});incoming.push(...page.keys);cursor=page.list_complete?null:page.cursor}while(cursor);
++   incoming.sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0);
++   journals.push(...incoming);
++   const missing=incoming.filter(k=>!run('SELECT id FROM archive_applied_ops WHERE id=?',[k.name]).results.length);
+    for(const entry of missing){
+     const text=await namespace.get(entry.name);
+-    if(!text)continue;
++    if(!text){if(window)throw Error('archive_journal_missing');continue;}
+     const op=JSON.parse(text);
+     if(!Array.isArray(op.statements)||op.statements.some(s=>!privateWrite(s.sql)))throw Error('Invalid private operation journal');
+     db.run('BEGIN');
+@@ -31,25 +53,28 @@
+      stats.journalReplayed++;
+     }catch(e){db.run('ROLLBACK');throw e}
+    }
++   if(window)journalCoverage={epoch:window.epoch,through:window.through};
+    if(missing.length)onReplay();nextScan=Date.now()<recheckUntil?Date.now()+60000:Infinity;
+   })();try{await scanning}finally{scanning=null}
+  }
+  function run(sql,params=[]){const statement=db.prepare(sql);try{statement.bind(params);const results=[];while(statement.step())results.push(statement.getAsObject());return{success:true,results,columns:statement.getColumnNames(),meta:{rows_read:0,rows_written:0,changes:/^\s*(SELECT|EXPLAIN|PRAGMA)/i.test(sql)?0:db.getRowsModified(),virtual_rows_returned:results.length}}}finally{statement.free()}}
+  async function journal(statements){
+   const at=Date.now(),id='journal/'+String(at).padStart(13,'0')+'-'+crypto.randomUUID(),privateStatements=statements.filter(s=>privateWrite(s.sql));
+-  await namespace.put(id,JSON.stringify({at,statements:privateStatements}),{metadata:{at}});run('INSERT OR IGNORE INTO archive_applied_ops VALUES(?,?)',[id,at]);journals.push({name:id,metadata:{at}});stats.journalWrites++;return{at,id};
++  const stored=await namespace.put(id,JSON.stringify({at,statements:privateStatements}),{metadata:{at}});
++run('INSERT OR IGNORE INTO archive_applied_ops VALUES(?,?)',[id,at]);journals.push({name:id,metadata:{at}});stats.journalWrites++;return{at,id,stored};
+  }
+  async function checkpoint({at,id}){
+   if(at-lastSave<15*60000)return;
+   const pause=1100-(Date.now()-lastSave);if(pause>0)await new Promise(resolve=>setTimeout(resolve,pause));
+   // Public metadata is replaceable cache; keep the private snapshot bounded.
+   for(const table of ['catalog','perde_metadata','watch_availability','perde_imdb_links']){const n=run('SELECT COUNT(*) AS n FROM '+table).results[0].n;if(n>512)db.run('DELETE FROM '+table)}
+-  db.run('PRAGMA wal_checkpoint;VACUUM;');const bytes=db.export();
++  // The mutation queue holds the database stable while gzip reads the committed file.
++  const bytes=db.archiveBytes();
+   const compressed=await new Response(stream(bytes).pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+-  await namespace.put('archive.sqlite.b64gz',Buffer.from(compressed).toString('base64'),{metadata:{checkpointAt:at,revision:id}});lastSave=Date.now();stats.snapshotWrites++;
++  await namespace.put('archive.sqlite.b64gz',Buffer.from(compressed).toString('base64'),{metadata:{checkpointAt:at,revision:id,...(journalCoverage?{journalCoverage}:{})}});lastSave=Date.now();stats.snapshotWrites++;
+   if(namespace.delete){const old=journals.filter(k=>(k.metadata?.at||at)<at-86400000).slice(0,64);for(const k of old)if(run('SELECT id FROM archive_applied_ops WHERE id=?',[k.name]).results.length){try{await namespace.delete(k.name);journals=journals.filter(x=>x.name!==k.name)}catch{}}}
+  }
+- function mutate(statements){const task=queue.catch(()=>{}).then(async()=>{await ready;await reconcile();db.run('BEGIN');let results,committed;try{results=statements.map(s=>run(guarded(s.sql),s.params));const changed=statements.filter((s,i)=>privateWrite(s.sql)&&results[i].meta.changes>0);if(changed.length)committed=await journal(changed);db.run('COMMIT')}catch(e){db.run('ROLLBACK');throw e}if(committed)try{await checkpoint(committed)}catch(e){stats.checkpointError=String(e.message)}return results});queue=task;return task}
++ function mutate(statements){const task=queue.catch(()=>{}).then(async()=>{await ready;await reconcile();db.run('BEGIN');let results,committed;try{results=statements.map(s=>run(guarded(s.sql),s.params));const changed=statements.filter((s,i)=>privateWrite(s.sql)&&results[i].meta.changes>0);if(changed.length)committed=await journal(changed);db.run('COMMIT')}catch(e){db.run('ROLLBACK');throw e}if(committed)try{const stored=committed.stored;if(journalCoverage&&stored?.epoch===journalCoverage.epoch&&stored.through===journalCoverage.through+1)journalCoverage=stored;await checkpoint(committed)}catch(e){stats.checkpointError=String(e.message)}return results});queue=task;return task}
+  function prepare(sql,params=[]){return{sql,params,bind(...values){return prepare(sql,values)},async all(){if(!/^\s*(SELECT|EXPLAIN|PRAGMA)/i.test(sql))return(await mutate([{sql,params}]))[0];await ready;await queue.catch(()=>{});await reconcile();return run(sql,params)},async run(){return this.all()},async first(column){const row=(await this.all()).results[0];return row?(column?row[column]:row):null},async raw(options){const r=await this.all(),rows=r.results.map(x=>r.columns.map(k=>x[k]));return options?.columnNames?[r.columns,...rows]:rows}}}
+  return{prepare,batch:mutate,ready,stats};
+ }
+diff --git a/perde-daily/src/runtime.mjs b/perde-daily/src/runtime.mjs
+--- a/perde-daily/src/runtime.mjs
++++ b/perde-daily/src/runtime.mjs
+@@ -18,82 +18,179 @@
+  if(cache)ctx.waitUntil(cache.put(key,new Response(JSON.stringify(d),{headers:{'Content-Type':'application/json','Cache-Control':'public,max-age=21600'}})).catch(()=>{}));return d;
+ }
+ const allowed=new Set(['language','include_adult','sort_by','vote_count.gte','with_genres','without_genres','with_origin_country','with_original_language','primary_release_year','first_air_date_year','primary_release_date.gte','primary_release_date.lte','first_air_date.gte','first_air_date.lte','with_runtime.gte','with_runtime.lte']);
+-export async function runtimeOrdered(request,env,ctx){
+- const source=new URL(request.url).searchParams;
+- const descending=source.get('perde_sort')==='runtime-desc';
+- const params=Object.fromEntries([...source].filter(([key])=>allowed.has(key)));
+- delete params.sort_by;
+- const providers=source.get('providers')||source.get('with_watch_providers');
+- if(providers){
+-  params.watch_region='TR';
+-  params.with_watch_providers=providers;
+-  params.with_watch_monetization_types=source.get('watch_access')==='stream'?'flatrate|free|ads':source.get('watch_access')==='free'?'free|ads':source.get('watch_access')==='rent_buy'?'rent|buy':'flatrate|free|ads|rent|buy';
+- }
+- const low=Math.max(1,Number(source.get('with_runtime.gte'))||1);
+- const high=Math.min(2147483647,Number(source.get('with_runtime.lte'))||2147483647);
+- const signature=JSON.stringify([descending,params,source.get('country_mode'),source.get('genre_unknown'),source.get('perde_hide_watched')]);
+- let queue=Number.isSafeInteger(low)&&Number.isSafeInteger(high)&&low<=high?[{low,high,page:1,offset:0}]:[];
+- if(source.get('perde_cursor')){
+-  try{
+-   const cursor=JSON.parse(source.get('perde_cursor'));
+-   if(cursor.key!==signature||!Array.isArray(cursor.queue)||cursor.queue.length>34||cursor.queue.some(part=>
+-    ![part.low,part.high,part.page,part.offset].every(Number.isSafeInteger)||part.low<low||part.high>high||part.high<part.low||part.page<1||part.page>500||part.offset<0||part.offset>20))throw Error();
+-   queue=cursor.queue;
+-  }catch{return Response.json({error:'invalid_cursor'},{status:400})}
+- }
+- const results=[];
+- let budget=5,capped=false;
+- while(queue.length&&budget-->0&&!results.length){
+-  const range=queue[0];
+-  const data=await tmdb(env,'discover/movie',{...params,sort_by:'popularity.desc',page:range.page,'with_runtime.gte':range.low,'with_runtime.lte':range.high});
+-  if(!Array.isArray(data.results)||!Number.isFinite(data.total_pages))throw Error('invalid_discovery');
+-  if(!data.results.length){queue.shift();continue}
+-  if(range.low!==range.high&&data.total_results>4){
+-   const mid=Math.floor((range.low+range.high)/2);
+-   const children=[{low:range.low,high:mid,page:1,offset:0},{low:mid+1,high:range.high,page:1,offset:0}];
+-   queue.splice(0,1,...(descending?children.reverse():children));
+-   continue;
++const runtimeRequests=new Map();
++async function fetchRuntimeDiscovery(url) {
++ const key=new URL(url);
++ key.searchParams.delete('api_key');
++ key.hostname='perde-tmdb-cache.invalid';
++ const cache=globalThis.caches?.default;
++ try{const hit=await cache?.match(key.href);if(hit)return hit}catch{}
++ const existing=runtimeRequests.get(key.href);
++ if(existing)return (await existing).clone();
++ const request=(async()=>{
++  const response=await fetch(url,{signal:AbortSignal.timeout(12000)});
++  if(response.ok&&cache)try{await cache.put(key.href,new Response(response.clone().body,{headers:{'Content-Type':'application/json','Cache-Control':'public,max-age=900'}}));}catch{}
++  return response;
++ })();
++ runtimeRequests.set(key.href,request);
++ try{return(await request).clone()}finally{runtimeRequests.delete(key.href)}
++}
++async function cachedRuntimePage(env, path, params) {
++  if(!env.TMDB_API_KEY)throw Error("tmdb_key_missing");
++  const url = new URL("https://api.themoviedb.org/3/" + path);
++  url.searchParams.set("api_key",env.TMDB_API_KEY);
++  for(const [key,value] of Object.entries({language:"tr-TR",...params}))url.searchParams.set(key,String(value));
++  url.searchParams.sort();
++  const response = await fetchRuntimeDiscovery(url);
++  if(!response.ok)throw Error("tmdb_http_"+response.status);
++  return response.json();
++}
++export async function runtimeOrdered(request, env3, ctx) {
++  const source = new URL(request.url).searchParams;
++  const descending = source.get("perde_sort") === "runtime-desc";
++  const params = Object.fromEntries([...source].filter(([key4]) => allowed.has(key4)));
++  delete params.sort_by;
++  const providers = source.get("providers") || source.get("with_watch_providers");
++  if (providers) {
++    params.watch_region = "TR";
++    params.with_watch_providers = providers;
++    params.with_watch_monetization_types = source.get("watch_access") === "stream" ? "flatrate|free|ads" : source.get("watch_access") === "free" ? "free|ads" : source.get("watch_access") === "rent_buy" ? "rent|buy" : "flatrate|free|ads|rent|buy";
+   }
+-  const needCountry=source.get('with_origin_country')&&source.get('country_mode')==='exclusive';
+-  const needsDetail=range.low!==range.high||needCountry;
+-  const chunk=needsDetail?data.results.slice(range.offset,range.offset+4):data.results;
+-  range.offset+=chunk.length;
+-  const ids=chunk.map(row=>'movie-'+row.id);
+-  const marks=await env.DB.prepare("SELECT item_id FROM marks WHERE user_id=? AND active=1 AND (kind='hidden' OR(kind='watched' AND ?=1)) AND item_id IN(SELECT value FROM json_each(?))")
+-   .bind(ARCHIVE,source.get('perde_hide_watched')==='1'?1:0,JSON.stringify(ids)).all();
+-  const excluded=new Set(marks.results.map(row=>row.item_id));
+-  const rows=chunk.filter(row=>!excluded.has('movie-'+row.id)&&
+-   (source.get('genre_unknown')!=='1'||Array.isArray(row.genre_ids)&&!row.genre_ids.length));
+-  const enriched=needsDetail?await Promise.all(rows.map(async row=>{
+-   const detail=await runtimeDetail(env,'movie',row.id,ctx,{persist:false});
+-   return {...row,...detail,runtime:runtimeValue(detail),genre_ids:detail.genres?.map(genre=>genre.id)||row.genre_ids};
+-  })):rows.map(row=>({...row,runtime:range.low}));
+-  for(const row of enriched)if(runtimeMatches(row,range.low,range.high)&&
+-    (!needCountry||countryMatches(row,source.get('with_origin_country'),'exclusive')))results.push({...row,media_type:'movie'});
+-  results.sort((a,b)=>(descending?b.runtime-a.runtime:a.runtime-b.runtime)||a.id-b.id);
+-  if(range.offset<data.results.length)continue;
+-  range.offset=0;
+-  if(range.page<data.total_pages&&range.page<500)range.page++;
+-  else{if(range.page===500&&data.total_pages>500)capped=true;queue.shift()}
+- }
+- const page=Number(source.get('page'))||1;
+- return Response.json({results,page,total_results:0,total_pages:queue.length?page+1:page,
+-  count_pending:true,capped,perde_has_more:Boolean(queue.length),
+-  perde_cursor:queue.length?JSON.stringify({key:signature,queue}):null},{headers:{'Cache-Control':'private,no-store'}});
++  const low = Math.max(1, Number(source.get("with_runtime.gte")) || 1);
++  const high = Math.min(2147483647, Number(source.get("with_runtime.lte")) || 2147483647);
++  const signature = JSON.stringify([descending, params, source.get("country_mode"), source.get("genre_unknown"), source.get("perde_hide_watched")]);
++  let queue = Number.isSafeInteger(low) && Number.isSafeInteger(high) && low <= high ? [{ low, high, page: 1, offset: 0 }] : [];
++  if (source.get("perde_cursor")) {
++    try {
++      const cursor = JSON.parse(source.get("perde_cursor"));
++      if (cursor.key !== signature || !Array.isArray(cursor.queue) || cursor.queue.length > 34 || cursor.queue.some((part) => ![part.low, part.high, part.page, part.offset].every(Number.isSafeInteger) || part.low < low || part.high > high || part.high < part.low || part.page < 1 || part.page > 500 || part.offset < 0 || part.offset > 20)) throw Error();
++      queue = cursor.queue;
++    } catch {
++      return Response.json({ error: "invalid_cursor" }, { status: 400 });
++    }
++  }
++  const results = [];
++  let budget = 5, capped = false, marksDeferred = false;
++  while (queue.length && budget-- > 0 && !results.length) {
++    const range = queue[0];
++    const data = await cachedRuntimePage(env3, "discover/movie", { ...params, sort_by: "popularity.desc", page: range.page, "with_runtime.gte": range.low, "with_runtime.lte": range.high });
++    if (!Array.isArray(data.results) || !Number.isFinite(data.total_pages)) throw Error("invalid_discovery");
++    if (!data.results.length) {
++      queue.shift();
++      continue;
++    }
++    if (range.low !== range.high && data.total_results > 4) {
++      const mid = Math.floor((range.low + range.high) / 2);
++      const children = [{ low: range.low, high: mid, page: 1, offset: 0 }, { low: mid + 1, high: range.high, page: 1, offset: 0 }];
++      queue.splice(0, 1, ...descending ? children.reverse() : children);
++      continue;
++    }
++    const needCountry = source.get("with_origin_country") && source.get("country_mode") === "exclusive";
++    const chunk = data.results.slice(range.offset, range.offset + 4);
++    range.offset += chunk.length;
++    const ids = chunk.map((row) => "movie-" + row.id);
++    const marks = marksDeferred ? {results:[]} : await env3.DB.prepare("SELECT item_id FROM marks WHERE user_id=? AND active=1 AND (kind='hidden' OR(kind='watched' AND ?=1)) AND item_id IN(SELECT value FROM json_each(?))").bind(ARCHIVE, source.get("perde_hide_watched") === "1" ? 1 : 0, JSON.stringify(ids)).all().catch(error=>{
++      if(source.get("perde_use_local_marks")!=="1" || !/memory limit and was reset/i.test(String(error?.message))) throw error;
++      marksDeferred=true;
++      return {results:[]};
++    });
++    const excluded = new Set(marks.results.map((row) => row.item_id));
++    const rows = chunk.filter((row) => !excluded.has("movie-" + row.id) && (source.get("genre_unknown") !== "1" || Array.isArray(row.genre_ids) && !row.genre_ids.length));
++    const enriched = await Promise.all(rows.map(async (row) => {
++      const detail2 = await runtimeDetail(env3, "movie", row.id, ctx, { persist: false });
++      return { ...row, ...detail2, runtime: runtimeValue(detail2), genre_ids: detail2.genres?.map((genre) => genre.id) || row.genre_ids };
++    }));
++    for (const row of enriched) if (runtimeMatches(row, range.low, range.high) && (!needCountry || countryMatches(row, source.get("with_origin_country"), "exclusive"))) results.push({ ...row, media_type: "movie" });
++    results.sort((a20, b12) => (descending ? b12.runtime - a20.runtime : a20.runtime - b12.runtime) || a20.id - b12.id);
++    if (range.offset < data.results.length) continue;
++    range.offset = 0;
++    if (range.page < data.total_pages && range.page < 500) range.page++;
++    else {
++      if (range.page === 500 && data.total_pages > 500) capped = true;
++      queue.shift();
++    }
++  }
++  const page = Number(source.get("page")) || 1;
++  return Response.json({
++    results,
++    page,
++    total_results: 0,
++    total_pages: queue.length ? page + 1 : page,
++    count_pending: true,
++    ...(marksDeferred?{perde_marks_deferred:true}:{}),
++    capped,
++    perde_has_more: Boolean(queue.length),
++    perde_cursor: queue.length ? JSON.stringify({ key: signature, queue }) : null
++  }, { headers: { "Cache-Control": "private,no-store" } });
+ }
+-export async function runtimeDiscover(request,env,ctx,{includeMarked=false}={}){
+- const p=new URL(request.url).searchParams,type=(p.get('path')||'').split('/')[1],q={};for(const [k,v]of p)if(allowed.has(k))q[k]=v;
+- const min=Math.max(1,Number(p.get('with_runtime.gte'))||0),max=p.get('with_runtime.lte')??'';q['with_runtime.gte']=min;if(max!=='')q['with_runtime.lte']=max;
+- if(p.get('providers')){q.watch_region='TR';q.with_watch_providers=p.get('providers');q.with_watch_monetization_types=p.get('watch_access')==='stream'?'flatrate|free|ads':p.get('watch_access')==='free'?'free|ads':p.get('watch_access')==='rent_buy'?'rent|buy':'flatrate|free|ads|rent|buy'}
+- const signature=JSON.stringify([type,q,p.get('country_mode'),p.get('perde_hide_watched'),includeMarked]);let state={v:2,key:signature,page:1,offset:0,bound:null,total:null};
+- if(p.get('perde_cursor'))try{const c=JSON.parse(p.get('perde_cursor'));if(c.v!==2||c.key!==signature||!Number.isInteger(c.page)||c.page<1||c.page>500||!Number.isInteger(c.offset)||c.offset<0||c.offset>20)throw Error();state=c}catch{return Response.json({error:'invalid_cursor'},{status:400})}
+- const sort=q.sort_by||'',chronological=/^(primary_release_date|first_air_date)\.(asc|desc)$/.test(sort),descending=sort.endsWith('.desc'),date=type==='movie'?'primary_release_date':'first_air_date',dateField=type==='movie'?'release_date':'first_air_date';
+- if(chronological){const from=q[date+'.gte']||'1800-01-01',to=q[date+'.lte']||'9999-12-31';q[date+'.gte']=descending?from:state.bound||from;q[date+'.lte']=descending?state.bound||to:to;if(type==='tv')q.include_null_first_air_dates=false}
+- const d=await tmdb(env,'discover/'+type,{...q,page:state.page});if(!Array.isArray(d.results))throw Error('invalid_discovery');if(state.total===null)state.total=d.total_results;
+- const ids=d.results.map(x=>type+'-'+x.id),marked=includeMarked?{results:[]}:await env.DB.prepare("SELECT item_id FROM marks WHERE user_id=? AND active=1 AND (kind='hidden' OR(kind='watched' AND ?=1)) AND item_id IN(SELECT value FROM json_each(?))").bind(ARCHIVE,p.get('perde_hide_watched')==='1'?1:0,JSON.stringify(ids)).all();
+- const excluded=new Set(marked.results.map(x=>x.item_id)),results=[];let checked=0;
+- if(includeMarked){const candidates=d.results.slice(state.offset,state.offset+6);state.offset+=candidates.length;checked=candidates.length;const details=await Promise.all(candidates.map(raw=>runtimeDetail(env,type,raw.id,ctx)));for(const detail of details)if((p.get('genre_unknown')!=='1'||Array.isArray(detail.genres)&&!detail.genres.length)&&runtimeMatches(detail,min,max)&&countryMatches(detail,p.get('with_origin_country'),p.get('country_mode')))results.push({...detail,runtime:runtimeValue(detail),media_type:type,genre_ids:(detail.genres||[]).map(x=>x.id),origin_country:detail.origin_country?.length?detail.origin_country:(detail.production_countries||[]).map(x=>x.iso_3166_1)})}
+- else while(state.offset<d.results.length&&checked<4){const raw=d.results[state.offset++];if(excluded.has(type+'-'+raw.id))continue;checked++;const detail=await runtimeDetail(env,type,raw.id,ctx);if((p.get('genre_unknown')!=='1'||Array.isArray(detail.genres)&&!detail.genres.length)&&runtimeMatches(detail,min,max)&&countryMatches(detail,p.get('with_origin_country'),p.get('country_mode')))results.push({...detail,runtime:runtimeValue(detail),media_type:type,genre_ids:(detail.genres||[]).map(x=>x.id),origin_country:detail.origin_country?.length?detail.origin_country:(detail.production_countries||[]).map(x=>x.iso_3166_1)})}
+- let done=false;if(state.offset>=d.results.length){state.offset=0;if(!d.results.length||state.page>=d.total_pages)done=true;else if(chronological){const boundary=d.results.at(-1)?.[dateField];if(!/^\d{4}-\d{2}-\d{2}$/.test(boundary||''))throw Error('missing_date');if(boundary!==state.bound){state.bound=boundary;state.page=1}else state.page++}else state.page++;if(state.page>500){if(chronological)return Response.json({error:'date_bucket_limit'},{status:503});done=true}}
+- return Response.json({page:Number(p.get('page'))||1,total_pages:chronological?(done?Number(p.get('page'))||1:500):d.total_pages,total_results:state.total,results,perde_cursor:done?null:JSON.stringify(state),perde_has_more:!done,runtime_verified:true,runtime_checked:checked},{headers:{'Cache-Control':'private,no-store'}});
++export async function runtimeDiscover(request, env3, ctx, { includeMarked = false } = {}) {
++  const p14 = new URL(request.url).searchParams, type = (p14.get("path") || "").split("/")[1], q10 = {};
++  for (const [k10, v14] of p14) if (allowed.has(k10)) q10[k10] = v14;
++  const min = Math.max(1, Number(p14.get("with_runtime.gte")) || 0), max = p14.get("with_runtime.lte") ?? "";
++  q10["with_runtime.gte"] = min;
++  if (max !== "") q10["with_runtime.lte"] = max;
++  if (p14.get("providers")) {
++    q10.watch_region = "TR";
++    q10.with_watch_providers = p14.get("providers");
++    q10.with_watch_monetization_types = p14.get("watch_access") === "stream" ? "flatrate|free|ads" : p14.get("watch_access") === "free" ? "free|ads" : p14.get("watch_access") === "rent_buy" ? "rent|buy" : "flatrate|free|ads|rent|buy";
++  }
++  const signature = JSON.stringify([type, q10, p14.get("country_mode"), p14.get("perde_hide_watched"), includeMarked]);
++  let state = { v: 2, key: signature, page: 1, offset: 0, bound: null, total: null };
++  if (p14.get("perde_cursor")) try {
++    const c16 = JSON.parse(p14.get("perde_cursor"));
++    if (c16.v !== 2 || c16.key !== signature || !Number.isInteger(c16.page) || c16.page < 1 || c16.page > 500 || !Number.isInteger(c16.offset) || c16.offset < 0 || c16.offset > 20) throw Error();
++    state = c16;
++  } catch {
++    return Response.json({ error: "invalid_cursor" }, { status: 400 });
++  }
++  const sort = q10.sort_by || "", chronological2 = /^(primary_release_date|first_air_date)\.(asc|desc)$/.test(sort), descending = sort.endsWith(".desc"), date = type === "movie" ? "primary_release_date" : "first_air_date", dateField = type === "movie" ? "release_date" : "first_air_date";
++  if (chronological2) {
++    const from = q10[date + ".gte"] || "1800-01-01", to2 = q10[date + ".lte"] || "9999-12-31";
++    q10[date + ".gte"] = descending ? from : state.bound || from;
++    q10[date + ".lte"] = descending ? state.bound || to2 : to2;
++    if (type === "tv") q10.include_null_first_air_dates = false;
++  }
++  const d15 = await cachedRuntimePage(env3, "discover/" + type, { ...q10, page: state.page });
++  if (!Array.isArray(d15.results)) throw Error("invalid_discovery");
++  if (state.total === null) state.total = d15.total_results;
++  let marksDeferred = false;
++  const ids = d15.results.map((x12) => type + "-" + x12.id), marked = includeMarked ? { results: [] } : await env3.DB.prepare("SELECT item_id FROM marks WHERE user_id=? AND active=1 AND (kind='hidden' OR(kind='watched' AND ?=1)) AND item_id IN(SELECT value FROM json_each(?))").bind(ARCHIVE, p14.get("perde_hide_watched") === "1" ? 1 : 0, JSON.stringify(ids)).all().catch(error=>{
++    if(p14.get("perde_use_local_marks")!=="1" || !/memory limit and was reset/i.test(String(error?.message))) throw error;
++    marksDeferred=true;
++    return {results:[]};
++  });
++  const excluded = new Set(marked.results.map((x12) => x12.item_id)), results = [];
++  let checked = 0;
++  if (includeMarked) {
++    const candidates = d15.results.slice(state.offset, state.offset + 6);
++    state.offset += candidates.length;
++    checked = candidates.length;
++    const details = await Promise.all(candidates.map((raw) => runtimeDetail(env3, type, raw.id, ctx)));
++    for (const detail2 of details) if ((p14.get("genre_unknown") !== "1" || Array.isArray(detail2.genres) && !detail2.genres.length) && runtimeMatches(detail2, min, max) && countryMatches(detail2, p14.get("with_origin_country"), p14.get("country_mode"))) results.push({ ...detail2, runtime: runtimeValue(detail2), media_type: type, genre_ids: (detail2.genres || []).map((x12) => x12.id), origin_country: detail2.origin_country?.length ? detail2.origin_country : (detail2.production_countries || []).map((x12) => x12.iso_3166_1) });
++  } else while (state.offset < d15.results.length && checked < 4) {
++    const raw = d15.results[state.offset++];
++    if (excluded.has(type + "-" + raw.id)) continue;
++    checked++;
++    const detail2 = await runtimeDetail(env3, type, raw.id, ctx);
++    if ((p14.get("genre_unknown") !== "1" || Array.isArray(detail2.genres) && !detail2.genres.length) && runtimeMatches(detail2, min, max) && countryMatches(detail2, p14.get("with_origin_country"), p14.get("country_mode"))) results.push({ ...detail2, runtime: runtimeValue(detail2), media_type: type, genre_ids: (detail2.genres || []).map((x12) => x12.id), origin_country: detail2.origin_country?.length ? detail2.origin_country : (detail2.production_countries || []).map((x12) => x12.iso_3166_1) });
++  }
++  let done = false;
++  if (state.offset >= d15.results.length) {
++    state.offset = 0;
++    if (!d15.results.length || state.page >= d15.total_pages) done = true;
++    else if (chronological2 && state.page === 500) {
++      const boundary = d15.results.at(-1)?.[dateField];
++      if (!/^\d{4}-\d{2}-\d{2}$/.test(boundary || "") || boundary === state.bound) {
++        return Response.json({error:"date_bucket_limit"},{status:503});
++      }
++      state.bound = boundary;
++      state.page = 1;
++    } else state.page++;
++    if (state.page > 500) {
++      if (chronological2) return Response.json({ error: "date_bucket_limit" }, { status: 503 });
++      done = true;
++    }
++  }
++  return Response.json({ page: Number(p14.get("page")) || 1, total_pages: chronological2 ? done ? Number(p14.get("page")) || 1 : 500 : d15.total_pages, total_results: state.total, results, perde_cursor: done ? null : JSON.stringify(state), perde_has_more: !done, runtime_verified: true, ...(marksDeferred?{perde_marks_deferred:true}:{}), runtime_checked: checked }, { headers: { "Cache-Control": "private,no-store" } });
+ }
++
+diff --git a/perde-daily/src/snapshot-browse.mjs b/perde-daily/src/snapshot-browse.mjs
+--- a/perde-daily/src/snapshot-browse.mjs
++++ b/perde-daily/src/snapshot-browse.mjs
+@@ -17,120 +17,193 @@
+   const genres = (p.get('genres_movie') + '|' + p.get('genres_tv')).split('|').map(Number);
+   return p.get('genre_selected') !== '1' || genres.some(id => chunk.genres.includes(id));
+ }
+-export async function snapshotBrowse(request, env) {
+-  const p = new URL(request.url).searchParams;
+-  if (!p.get('providers') || p.has('counts_only') || p.has('status')) return null;
+-  let state = states.get(env.ASSETS);
+-  if (!state || Date.now() - state.at > 60000) {
+-    const response = await env.ASSETS.fetch(new Request('https://assets.invalid/platform-snapshots/manifest.json'));
++export async function snapshotBrowse(request, env3) {
++  const p14 = new URL(request.url).searchParams;
++  if (!p14.get("providers") || p14.has("counts_only") || p14.has("status")) return null;
++  let state = states.get(env3.ASSETS);
++  if (!state || Date.now() - state.at > 6e4) {
++    const response = await env3.ASSETS.fetch(new Request("https://assets.invalid/platform-snapshots/manifest.json"));
+     if (!response.ok) return null;
+-    const manifest = await response.json();
+-    if (!manifest.browse || Date.now() - Date.parse(manifest.built_at) > 36 * 3600000) return null;
+-    state = {manifest, at: Date.now(), chunks: new Map(), indexes: new Map()};
+-    states.set(env.ASSETS, state);
+-  }
+-  const {manifest} = state;
+-  const sorts = manifest.browse.sorts || ['popular', 'votes', 'rating', 'old', 'new', 'title'];
+-  const sort = sorts.includes(p.get('sort')) ? p.get('sort') : 'popular';
+-  if (['old', 'new'].includes(sort)) p.set('dated', '1');
+-  const signature = new URLSearchParams(p);
+-  signature.delete('cursor');
++    const manifest3 = await response.json();
++    const snapshotTime = Date.parse(manifest3.built_at);
++    if (!manifest3.browse || !Number.isFinite(snapshotTime) || Date.now() - snapshotTime > 7 * 864e5) return null;
++    state = { manifest: manifest3, at: Date.now(), corrections: new Map(), chunks: /* @__PURE__ */ new Map(), indexes: /* @__PURE__ */ new Map() };
++    states.set(env3.ASSETS, state);
++  }
++  const { manifest: manifest2 } = state;
++  const sorts = manifest2.browse.sorts || ["popular", "votes", "rating", "old", "new", "title"];
++  const sort = sorts.includes(p14.get("sort")) ? p14.get("sort") : "popular";
++  if (["old", "new"].includes(sort)) p14.set("dated", "1");
++  const signature = new URLSearchParams(p14);
++  signature.delete("cursor");
+   signature.sort();
+-  const key = signature.toString();
++  const key4 = signature.toString();
+   if (!state.indexes.has(sort)) {
+-    const response = await env.ASSETS.fetch(new Request('https://assets.invalid/platform-snapshots/browse-index-' + sort + '.json'));
++    const response = await env3.ASSETS.fetch(new Request("https://assets.invalid/platform-snapshots/browse-index-" + sort + ".json"));
+     state.indexes.set(sort, response.ok ? await response.json() : []);
+   }
+   let offset = 0;
+-  if (p.get('cursor')) {
++  if (p14.get("cursor")) {
+     try {
+-      const cursor = JSON.parse(p.get('cursor'));
+-      if (cursor.key !== key || cursor.snapshot !== manifest.built_at ||
+-          !Number.isSafeInteger(cursor.offset) || cursor.offset < 0 || cursor.offset > manifest.browse.total) throw Error();
++      const cursor = JSON.parse(p14.get("cursor"));
++      if (cursor.key !== key4 || cursor.snapshot !== manifest2.built_at || !Number.isSafeInteger(cursor.offset) || cursor.offset < 0 || cursor.offset > manifest2.browse.total) throw Error();
+       offset = cursor.offset;
+     } catch {
+-      return Response.json({error: 'invalid_cursor'}, {status: 400});
++      return Response.json({ error: "invalid_cursor" }, { status: 400 });
+     }
+   }
+   const candidates = [];
+   let scanned = 0;
+-  while (offset < manifest.browse.total && scanned < 1024 && candidates.length < 20) {
+-    const part = Math.floor(offset / manifest.browse.chunk_size);
+-    if (!chunkMayMatch(state.indexes.get(sort)[part], p)) {
+-      offset = Math.min(manifest.browse.total, (part + 1) * manifest.browse.chunk_size);
++  const targetCount=p14.get("perde_use_local_marks")==="1"?120:20;
++  while (offset < manifest2.browse.total && scanned < 1536 && candidates.length < targetCount) {
++    const part = Math.floor(offset / manifest2.browse.chunk_size);
++    if (!chunkMayMatch(state.indexes.get(sort)[part], p14)) {
++      offset = Math.min(manifest2.browse.total, (part + 1) * manifest2.browse.chunk_size);
+       continue;
+     }
+-    const name = sort + '-' + String(part).padStart(4, '0');
++    const name = sort + "-" + String(part).padStart(4, "0");
+     let rows = state.chunks.get(name);
+     if (!rows) {
+-      const response = await env.ASSETS.fetch(new Request('https://assets.invalid/platform-snapshots/browse-' + name + '.json'));
+-      if (!response.ok) throw Error('snapshot_browse_incomplete');
++      const response = await env3.ASSETS.fetch(new Request("https://assets.invalid/platform-snapshots/browse-" + name + ".json"));
++      if (!response.ok) throw Error("snapshot_browse_incomplete");
+       rows = await response.json();
+       state.chunks.set(name, rows);
+       while (state.chunks.size > 12) state.chunks.delete(state.chunks.keys().next().value);
+     }
+-    const row = rows[offset % manifest.browse.chunk_size];
+-    if (!row) throw Error('snapshot_browse_invalid');
++    const row = rows[offset % manifest2.browse.chunk_size];
++    if (!row) throw Error("snapshot_browse_invalid");
+     offset++;
+     scanned++;
+-    if (matchesSnapshotRow(row, p)) candidates.push(row);
+-  }
+-  const ids = candidates.map(row => row[0]);
+-  const corrections = await correctionRows(env, ids);
+-  const blocked = new Set(corrections.filter(row => row.blocked === 1).map(row => row.item_id + ':' + row.provider_id));
+-  const marks = await env.DB.prepare("SELECT item_id FROM marks WHERE user_id=? AND active=1 AND (kind='hidden' OR(kind='watched' AND ?=1)) AND item_id IN(SELECT value FROM json_each(?))")
+-    .bind(ARCHIVE, p.get('hide_watched') === '1' ? 1 : 0, JSON.stringify(ids)).all();
+-  const excluded = new Set(marks.results.map(row => row.item_id));
+-  const results = candidates.filter(row => !excluded.has(row[0]) && matchesSnapshotRow(row, p, blocked)).map(row => {
+-    const [type, number] = row[0].split('-');
+-    const offers = Object.entries(row[8]).filter(([provider]) => !blocked.has(row[0] + ':' + provider))
+-      .map(([provider, types]) => ({id: Number(provider), name: manifest.browse.providers[provider] || 'Platform ' + provider, types}));
+-    return {id: Number(number), media_type: type, adult: Boolean(row[1]),
+-      title: row[10], name: row[10], original_title: row[10], original_name: row[10],
+-      [type === 'movie' ? 'release_date' : 'first_air_date']: row[2], genre_ids: row[3], origin_country: row[4],
+-      original_language: row[5], vote_count: row[6], runtime: row[7], popularity: row[11], vote_average: row[12],
+-      imdb_rating: row[14] ?? null, imdb_votes: row[15] ?? null,
+-      needs_detail: true, in_catalog: true,
+-      watch_availability: {region: 'TR', offers, checked_at: row[9], source: 'Günlük Türkiye platform kataloğu'}};
++    if (matchesSnapshotRow(row, p14)) candidates.push(row);
++  }
++  const ids = candidates.map((row) => row[0]);
++  let provisional=Date.now()-Date.parse(manifest2.built_at)>36*36e5, marksDeferred=false;
++  const allowLocal=p14.get("perde_use_local_marks")==="1";
++  const memoryReset=error=>/memory limit and was reset/i.test(String(error?.message));
++  let corrections=[];
++  if(ids.length){
++    try {
++      corrections=await correctionRows(env3,ids);
++      for(const id of ids)state.corrections.set(id,corrections.filter(row=>row.item_id===id));
++      while(state.corrections.size>1024)state.corrections.delete(state.corrections.keys().next().value);
++    } catch(error) {
++      if(!allowLocal||!memoryReset(error))throw error;
++      provisional=true;
++      marksDeferred=true;
++      corrections=ids.flatMap(id=>state.corrections.get(id)||[]);
++    }
++  }
++  const blocked = new Set(corrections.filter((row) => row.blocked === 1).map((row) => row.item_id + ":" + row.provider_id));
++  const marks = !ids.length||marksDeferred ? {results:[]} : await env3.DB.prepare("SELECT item_id FROM marks WHERE user_id=? AND active=1 AND (kind='hidden' OR(kind='watched' AND ?=1)) AND item_id IN(SELECT value FROM json_each(?))").bind(ARCHIVE, p14.get("hide_watched") === "1" ? 1 : 0, JSON.stringify(ids)).all().catch(error=>{
++    if(!allowLocal||!memoryReset(error))throw error;
++    marksDeferred=true;
++    return {results:[]};
+   });
+-  return Response.json({results, source: 'fast_filtered_discovery', filtered: true, capped: false,
+-    count_pending: true, total_results: 0, total_before_exclusions: 0, candidate_total: manifest.currently_available,
+-    eligible_mark_ids: [], scanned, snapshot: manifest.snapshot,
+-    next_cursor: offset < manifest.browse.total ? JSON.stringify({key, snapshot: manifest.built_at, offset}) : null},
+-    {headers: {'Cache-Control': 'private,no-store'}});
++  const excluded = new Set(marks.results.map((row) => row.item_id));
++  const results = candidates.filter((row) => !excluded.has(row[0]) && matchesSnapshotRow(row, p14, blocked)).map((row) => {
++    const [type, number] = row[0].split("-");
++    const offers2 = Object.entries(row[8]).filter(([provider]) => !blocked.has(row[0] + ":" + provider)).map(([provider, types]) => ({ id: Number(provider), name: manifest2.browse.providers[provider] || "Platform " + provider, types }));
++    return {
++      id: Number(number),
++      media_type: type,
++      adult: Boolean(row[1]),
++      title: row[10],
++      name: row[10],
++      original_title: row[10],
++      original_name: row[10],
++      [type === "movie" ? "release_date" : "first_air_date"]: row[2],
++      genre_ids: row[3],
++      origin_country: row[4],
++      original_language: row[5],
++      vote_count: row[6],
++      runtime: row[7],
++      popularity: row[11],
++      vote_average: row[12],
++      imdb_rating: row[14] ?? null,
++      imdb_votes: row[15] ?? null,
++      needs_detail: true,
++      in_catalog: true,
++      watch_availability: { region: "TR", offers: offers2, checked_at: row[9], source: "G\xFCnl\xFCk T\xFCrkiye platform katalo\u011Fu" }
++    };
++  });
++  return Response.json(
++    {
++      results,
++      source: "fast_filtered_discovery",
++      filtered: true,
++      capped: false,
++      count_pending: true,
++      total_results: 0,
++      total_before_exclusions: 0,
++      candidate_total: manifest2.currently_available,
++      eligible_mark_ids: [],
++      scanned,
++      snapshot: manifest2.snapshot,
++      platform_snapshot:manifest2.built_at.slice(0,10),
++      platform_provisional:provisional,
++      ...(marksDeferred?{perde_marks_deferred:true}:{}),
++      next_cursor: offset < manifest2.browse.total ? JSON.stringify({ key: key4, snapshot: manifest2.built_at, offset }) : null
++    },
++    { headers: { "Cache-Control": "private,no-store" } }
++  );
+ }
+-
+-export async function snapshotDiscover(request, env) {
++export async function snapshotDiscover(request, env3) {
+   const source = new URL(request.url).searchParams;
+-  if (!(source.get('providers') || source.get('with_watch_providers'))) return null;
+-  const type = (source.get('path') || '').split('/')[1];
+-  const sort = source.get('sort_by') || '';
+-  const orders = {'popularity.desc': 'popular', 'vote_count.desc': 'votes', 'vote_average.desc': 'rating',
+-    'primary_release_date.asc': 'old', 'primary_release_date.desc': 'new',
+-    'first_air_date.asc': 'old', 'first_air_date.desc': 'new', 'title.asc': 'title', 'name.asc': 'title'};
+-  const p = new URLSearchParams({type, sort: source.get('perde_sort') || orders[sort] || 'popular',
+-    adult: source.get('include_adult') === 'true' ? '1' : '0',
+-    providers: source.get('providers') || source.get('with_watch_providers'),
+-    hide_watched: source.get('perde_hide_watched') || '0'});
+-  for (const [from, to] of [['with_origin_country', 'country'], ['country_mode', 'country_mode'],
+-    ['with_original_language', 'original_language'], ['vote_count.gte', 'min_votes'],
+-    ['with_runtime.gte', 'runtime_min'], ['with_runtime.lte', 'runtime_max'],
+-    ['primary_release_year', 'year'], ['first_air_date_year', 'year'], ['watch_access', 'watch_access']]) {
+-    if (source.get(from)) p.set(to, source.get(from));
+-  }
+-  const date = type === 'movie' ? 'primary_release_date' : 'first_air_date';
+-  if (source.get(date + '.gte')) p.set('year_from', source.get(date + '.gte').slice(0, 4));
+-  if (source.get(date + '.lte')) p.set('year_to', source.get(date + '.lte').slice(0, 4));
+-  if (source.get('with_genres')) {
+-    p.set('genre_selected', '1');
+-    p.set('genres_' + type, source.get('with_genres').replaceAll(',', '|'));
+-  }
+-  if (source.get('genre_unknown') === '1') p.set('genre_unknown', '1');
+-  if (source.get('perde_cursor')) p.set('cursor', source.get('perde_cursor'));
+-  const response = await snapshotBrowse(new Request('https://archive.internal/api/catalog-index?' + p), env);
++  if (!(source.get("providers") || source.get("with_watch_providers"))) return null;
++  const type = (source.get("path") || "").split("/")[1];
++  const sort = source.get("sort_by") || "";
++  const orders = {
++    "popularity.desc": "popular",
++    "vote_count.desc": "votes",
++    "vote_average.desc": "rating",
++    "primary_release_date.asc": "old",
++    "primary_release_date.desc": "new",
++    "first_air_date.asc": "old",
++    "first_air_date.desc": "new",
++    "title.asc": "title",
++    "name.asc": "title"
++  };
++  const p14 = new URLSearchParams({
++    type,
++    sort: source.get("perde_sort") || orders[sort] || "popular",
++    adult: source.get("include_adult") === "true" ? "1" : "0",
++    providers: source.get("providers") || source.get("with_watch_providers"),
++    hide_watched: source.get("perde_hide_watched") || "0"
++  });
++  for (const [from, to2] of [
++    ["with_origin_country", "country"],
++    ["country_mode", "country_mode"],
++    ["with_original_language", "original_language"],
++    ["vote_count.gte", "min_votes"],
++    ["with_runtime.gte", "runtime_min"],
++    ["with_runtime.lte", "runtime_max"],
++    ["primary_release_year", "year"],
++    ["first_air_date_year", "year"],
++    ["watch_access", "watch_access"]
++  ]) {
++    if (source.get(from)) p14.set(to2, source.get(from));
++  }
++  if(source.get("perde_use_local_marks")==="1")p14.set("perde_use_local_marks","1");
++  const date = type === "movie" ? "primary_release_date" : "first_air_date";
++  if (source.get(date + ".gte")) p14.set("year_from", source.get(date + ".gte").slice(0, 4));
++  if (source.get(date + ".lte")) p14.set("year_to", source.get(date + ".lte").slice(0, 4));
++  if (source.get("with_genres")) {
++    p14.set("genre_selected", "1");
++    p14.set("genres_" + type, source.get("with_genres").replaceAll(",", "|"));
++  }
++  if (source.get("genre_unknown") === "1") p14.set("genre_unknown", "1");
++  if (source.get("perde_cursor")) p14.set("cursor", source.get("perde_cursor"));
++  const response = await snapshotBrowse(new Request("https://archive.internal/api/catalog-index?" + p14), env3);
+   if (!response || !response.ok) return response;
+   const data = await response.json();
+-  return Response.json({...data, page: Number(source.get('page')) || 1, total_pages: 1,
+-    perde_cursor: data.next_cursor, perde_has_more: Boolean(data.next_cursor)},
+-    {headers: {'Cache-Control': 'private,no-store'}});
++  return Response.json(
++    {
++      ...data,
++      page: Number(source.get("page")) || 1,
++      total_pages: 1,
++      perde_cursor: data.next_cursor,
++      perde_has_more: Boolean(data.next_cursor)
++    },
++    { headers: { "Cache-Control": "private,no-store" } }
++  );
+ }
+diff --git a/perde-daily/src/snapshot-count.mjs b/perde-daily/src/snapshot-count.mjs
+--- a/perde-daily/src/snapshot-count.mjs
++++ b/perde-daily/src/snapshot-count.mjs
+@@ -34,7 +34,9 @@
+  const r=await env.ASSETS.fetch(new Request('https://assets.invalid/platform-snapshots/count-'+String(part).padStart(2,'0')+'.json'));if(!r.ok)throw Error('snapshot_count_shard_missing');
+  const rows=await r.json(),rowIds=rows.map(x=>x[0]),corrections=await correctionRows(env,rowIds),blocked=new Set(corrections.filter(x=>x.blocked===1).map(x=>x.item_id+':'+x.provider_id));
+  const ids=rows.filter(row=>matchesSnapshotRow(row,p,blocked)).map(row=>row[0]);
++ const cursor=part+1<state.manifest.count_shards?JSON.stringify({snapshot_count:true,snapshot:state.manifest.built_at,key,part:part+1}):null;
++ if(p.get('membership_only')==='1')return Response.json({source_ids:ids,eligible_mark_ids:[],count_checked:rows.length,next_count_cursor:cursor,count_source:'daily_platform_snapshot'},{headers:{'Cache-Control':'private,no-store'}});
+  const marks=await env.DB.prepare("SELECT item_id,kind FROM marks WHERE user_id=? AND active=1 AND kind IN ('watched','hidden') AND item_id IN(SELECT value FROM json_each(?))").bind(ARCHIVE,JSON.stringify(ids)).all();
+  const personal=new Set(marks.results.map(x=>x.item_id)),excluded=new Set(marks.results.filter(x=>x.kind==='hidden'||p.get('hide_watched')==='1').map(x=>x.item_id));
+- return Response.json({source_ids:ids,eligible_mark_ids:ids.filter(x=>personal.has(x)),source_total_delta:ids.length,source_remaining_delta:ids.filter(x=>!excluded.has(x)).length,count_checked:rows.length,next_count_cursor:part+1<state.manifest.count_shards?JSON.stringify({snapshot_count:true,snapshot:state.manifest.built_at,key,part:part+1}):null,count_source:'daily_platform_snapshot',snapshot:state.manifest.snapshot},{headers:{'Cache-Control':'private,no-store'}});
++ return Response.json({source_ids:ids,eligible_mark_ids:ids.filter(x=>personal.has(x)),source_total_delta:ids.length,source_remaining_delta:ids.filter(x=>!excluded.has(x)).length,count_checked:rows.length,next_count_cursor:cursor,count_source:'daily_platform_snapshot',snapshot:state.manifest.snapshot},{headers:{'Cache-Control':'private,no-store'}});
+ }
+diff --git a/perde-daily/src/snapshot-search.mjs b/perde-daily/src/snapshot-search.mjs
+--- a/perde-daily/src/snapshot-search.mjs
++++ b/perde-daily/src/snapshot-search.mjs
+@@ -1,6 +1,15 @@
+ import {matchesSnapshotRow} from './snapshot-count.mjs';
+ import {platformRecords} from './platform-snapshot.mjs';
+ import {correctAvailability,correctionRows} from './corrections.mjs';
++import {ARCHIVE} from './database.mjs';
++
++export async function hiddenSearchIds(env,source,ids) {
++  if (!env.DB || !ids.length || source.get('include_hidden') === '1') return new Set();
++  const {results} = await env.DB.prepare(
++    "SELECT item_id FROM marks WHERE user_id=? AND active=1 AND kind='hidden' AND item_id IN(SELECT value FROM json_each(?))"
++  ).bind(ARCHIVE,JSON.stringify(ids)).all();
++  return new Set(results.map(row=>row.item_id));
++}
+ 
+ function normalized(value) {
+   return value.toLowerCase().replaceAll('ı', 'i').normalize('NFKD')
+@@ -26,12 +35,15 @@
+   }
+   const rows = (await response.json()).filter(row => matchesSnapshotRow(row, p) &&
+     [row[10], row[13] || ''].some(title => normalized(title).includes(query)));
+-  const corrections = await correctionRows(env, rows.map(row => row[0]));
++  const hidden=await hiddenSearchIds(env,source,rows.map(row=>row[0]));
++  const visible=rows.filter(row=>!hidden.has(row[0]));
++  const corrections = visible.length?await correctionRows(env, visible.map(row => row[0])):[];
+   const blocked = new Set(corrections.filter(row => row.blocked === 1).map(row => row.item_id + ':' + row.provider_id));
+-  const matches = rows.filter(row => matchesSnapshotRow(row, p, blocked));
++  const matches = visible.filter(row => matchesSnapshotRow(row, p, blocked));
+   const page = Math.max(1, Number(source.get('page')) || 1);
++  if (!matches.length && page === 1 && !hidden.size) return null;
+   const ids = matches.slice((page - 1) * 20, page * 20).map(row => row[0]);
+-  const daily = await platformRecords(env, ids);
++  const daily = ids.length?await platformRecords(env, ids):null;
+   const results = ids.flatMap(id => {
+     const record=daily?.records[id];
+     if(!record?.detail)return [];
+diff --git a/perde-daily/src/source-count.mjs b/perde-daily/src/source-count.mjs
+--- a/perde-daily/src/source-count.mjs
++++ b/perde-daily/src/source-count.mjs
+@@ -78,6 +78,7 @@
+  const snapshot=await snapshotCount(request,env);if(snapshot)return snapshot;
+ 
+  const p=new URL(request.url).searchParams;
++ const membershipOnly=p.get('membership_only')==='1';
+ 
+  // Exact production-country and runtime checks still need title details in the retained path.
+ 
+@@ -88,6 +89,7 @@
+  const types=(p.get('type')?[p.get('type')]:['movie','tv']).filter(t=>!hasRuntime||t==='movie').filter(t=>p.get('genre_selected')!=='1'||p.get('genres_'+t));
+  const windowResult=()=>windowedCount(p,types,(type,page,window)=>pageData(env,p,type,page,ctx,window),async(ids,checked,cursor)=>{
+   ids=await filterCorrectedIds(env,ids,p);
++  if(membershipOnly)return json({source_ids:ids,eligible_mark_ids:[],count_checked:checked,next_count_cursor:cursor});
+   const rows=await env.DB.prepare("SELECT item_id,kind FROM marks WHERE user_id=? AND active=1 AND kind IN ('watched','hidden') AND item_id IN(SELECT value FROM json_each(?))").bind(ARCHIVE,JSON.stringify(ids)).all();
+   const personal=new Set(rows.results.map(x=>x.item_id)),excluded=new Set(rows.results.filter(x=>x.kind==='hidden'||p.get('hide_watched')==='1').map(x=>x.item_id));
+   return json({source_ids:ids,eligible_mark_ids:ids.filter(x=>personal.has(x)),source_total_delta:ids.length,source_remaining_delta:ids.filter(x=>!excluded.has(x)).length,count_checked:checked,next_count_cursor:cursor});
+@@ -108,7 +110,7 @@
+ 
+  }catch{return json({error:'invalid_cursor'},400)}
+ 
+- if(state.t>=types.length)return json({eligible_mark_ids:[],source_total_delta:0,source_remaining_delta:0,count_checked:0,next_count_cursor:null,source_total:0});
++ if(state.t>=types.length)return json({source_ids:[],eligible_mark_ids:[],source_total_delta:0,source_remaining_delta:0,count_checked:0,next_count_cursor:null,source_total:0});
+ 
+  try{
+ 
+@@ -116,7 +118,7 @@
+ 
+    if(first.total_pages>500){if(p.get('dated')==='1')return await windowResult();return json({error:'source_count_limit',message:'Tarihsiz geniş seçim sayfa sınırını aşıyor; yıl sıralamasıyla tam sayım yapılabilir.'},503)}
+ 
+-   const other=types.length>1?await pageData(env,p,types[1-typeIndex],1,ctx):null;
++   const other=!membershipOnly&&types.length>1?await pageData(env,p,types[1-typeIndex],1,ctx):null;
+ 
+    if(other?.total_pages>500){if(p.get('dated')==='1')return await windowResult();return json({error:'source_count_limit',message:'Tarihsiz geniş seçim sayfa sınırını aşıyor; yıl sıralamasıyla tam sayım yapılabilir.'},503)}
+ 
+@@ -126,13 +128,14 @@
+ 
+    const rows=pages.flatMap((x,i)=>i===0?x.results.slice(state.offset):x.results).filter(x=>!p.get('year')||String(x[type==='movie'?'release_date':'first_air_date']||'').slice(0,4)===p.get('year')),ids=await filterCorrectedIds(env,[...new Set(rows.map(x=>type+'-'+x.id))],p);
+ 
++   state.page=last+1;state.offset=0;if(state.page>first.total_pages){state.t++;state.page=1}
++   const cursor=state.t<types.length?JSON.stringify(state):null;
++   if(membershipOnly)return json({source_ids:ids,eligible_mark_ids:[],count_checked:ids.length,next_count_cursor:cursor});
+    const marked=await env.DB.prepare("SELECT item_id,kind FROM marks WHERE user_id=? AND active=1 AND kind IN ('watched','hidden') AND item_id IN (SELECT value FROM json_each(?))").bind(ARCHIVE,JSON.stringify(ids)).all();
+ 
+    const personal=new Set(marked.results.map(x=>x.item_id)),excluded=new Set(marked.results.filter(x=>x.kind==='hidden'||p.get('hide_watched')==='1').map(x=>x.item_id));
+ 
+-   state.page=last+1;state.offset=0;if(state.page>first.total_pages){state.t++;state.page=1}
+-
+-   return json({source_ids:ids,eligible_mark_ids:ids.filter(id=>personal.has(id)),source_total_delta:ids.length,source_remaining_delta:ids.filter(id=>!excluded.has(id)).length,count_checked:ids.length,next_count_cursor:state.t<types.length?JSON.stringify(state):null,source_total:sourceTotal});
++   return json({source_ids:ids,eligible_mark_ids:ids.filter(id=>personal.has(id)),source_total_delta:ids.length,source_remaining_delta:ids.filter(id=>!excluded.has(id)).length,count_checked:ids.length,next_count_cursor:cursor,source_total:sourceTotal});
+ 
+  }catch{return json({error:'source_count_unavailable'},502)}
+ 
+diff --git a/perde-daily/src/supplemental-search.mjs b/perde-daily/src/supplemental-search.mjs
+--- a/perde-daily/src/supplemental-search.mjs
++++ b/perde-daily/src/supplemental-search.mjs
+@@ -1,4 +1,4 @@
+-import {snapshotSearch} from './snapshot-search.mjs';
++import {hiddenSearchIds,snapshotSearch} from './snapshot-search.mjs';
+ import {platformRecords} from './platform-snapshot.mjs';
+ import {correctAvailability,correctionRows,filterCorrectedIds} from './corrections.mjs';
+ import {countryMatches} from './runtime.mjs';
+@@ -9,24 +9,30 @@
+   const p = new URL(request.url).searchParams;
+   if (!/^search\/(movie|tv)$/.test(p.get('path') || '')) return null;
+   const type = p.get('path').split('/')[1];
+-  const snapshot=await snapshotSearch(request,env);
++  const providers=p.get('providers')||p.get('with_watch_providers');
++  const snapshot=providers?await snapshotSearch(request,env).catch(()=>null):null;
+   if(snapshot)return snapshot;
+   // Upstream search has title coverage; the daily snapshot has our verified availability.
+   const upstream = new URL(request.url);
+   upstream.searchParams.delete('providers');
+   upstream.searchParams.delete('with_watch_providers');
+-  const response = await run(new Request(upstream, request));
+-  if (!response.ok) return response;
+-  const data = await response.json();
+   const query = normalized(p.get('query') || '');
+   const prefix = (query.split(' ')[0] || '').slice(0,2);
+   const hex = [...new TextEncoder().encode(prefix)].map(value=>value.toString(16).padStart(2,'0')).join('');
+-  const extraResponse = prefix ? await env.ASSETS.fetch(new Request('https://assets.invalid/catalogue/supplemental-search-'+hex+'.json')) : null;
++  const [response,extraResponse]=await Promise.all([
++    run(new Request(upstream, request)),
++    prefix ? env.ASSETS.fetch(new Request('https://assets.invalid/catalogue/supplemental-search-'+hex+'.json')).catch(()=>null) : null
++  ]);
++  const data = response.ok ? await response.json() : { results:[], total_results:0, total_pages:0 };
+   const extraDetails = extraResponse?.ok ? await extraResponse.json() : [];
+-  const extras = extraDetails.filter(row=>row.media_type===type&&[row.title,row.original_title].some(title=>normalized(title||'').includes(query)));
++  const extraMatches = extraDetails.filter(row=>row.media_type===type&&[row.title,row.original_title].some(title=>normalized(title||'').includes(query)));
++  const hidden=await hiddenSearchIds(env,p,extraMatches.map(row=>type+'-'+row.id));
++  const extras=extraMatches.filter(row=>!hidden.has(type+'-'+row.id));
+   const page=Number(p.get('page')||1);
+   const selectedExtras=extras.slice((page-1)*20,page*20);
+-  const daily = await platformRecords(env, [...new Set([...selectedExtras.map(row=>type+'-'+row.id), ...(data.results || []).map(row => type + '-' + row.id)])]);
++  if (!response.ok&&!selectedExtras.length)return response;
++  if (!providers&&!selectedExtras.length)return Response.json(data,{headers:{'Cache-Control':'private,no-store'}});
++  const daily = await platformRecords(env, [...new Set([...selectedExtras.map(row=>type+'-'+row.id), ...(providers?data.results:[]).map(row => type + '-' + row.id)])]);
+   const rows = new Map((data.results || []).map(row => [type + '-' + row.id, {...row,
+     watch_availability: daily?.records[type + '-' + row.id]?.availability || row.watch_availability}]));
+   for (const entry of selectedExtras) {
+@@ -42,10 +48,12 @@
+   }
+   const ids = [...rows.keys()];
+   const allowed = new Set(await filterCorrectedIds(env, ids, p));
+-  const corrections = ids.length ? await correctionRows(env, ids) : [];
++  const availabilityIds=[...rows].filter(([,row])=>row.watch_availability).map(([id])=>id);
++  const corrections = availabilityIds.length ? await correctionRows(env, availabilityIds) : [];
+   data.results = [...rows].filter(([id]) => allowed.has(id)).map(([id, row]) => row.watch_availability
+     ? {...row,watch_availability:correctAvailability(id,row.watch_availability,corrections)} : row);
+   data.total_results = (data.total_results || 0) + extras.length;
+   if (data.results.length) data.total_pages = Math.max(1, data.total_pages || 0,Math.ceil(extras.length/20));
++  if(!response.ok&&!data.results.length)return response;
+   return Response.json(data, {headers: {'Cache-Control': 'private,no-store'}});
+ }
+diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
+--- a/perde-daily/src/worker.mjs
++++ b/perde-daily/src/worker.mjs
+@@ -1,5 +1,6 @@
+ import {platformRecords} from './platform-snapshot.mjs';
+-import {attachIMDb} from '../vendor/application.mjs';
++import {attachIMDb,chronological} from '../vendor/application.mjs';
++import {indexedChronology} from './chronology-index.mjs';
+ import {snapshotBrowse,snapshotDiscover} from './snapshot-browse.mjs';
+ import {supplementalSearch} from './supplemental-search.mjs';
+ import application from '../vendor/application.mjs';
+@@ -16,7 +17,7 @@
+ const json=(data,status=200)=>Response.json(data,{status,headers:{'Cache-Control':'private,no-store'}});
+ const redirect=location=>new Response(null,{status:303,headers:{Location:location,'Cache-Control':'no-store'}});
+ const ownerId='perde-owner';
+-const UI_BUILD='2026-12-02-metadata-audit-v5';
++const UI_BUILD='2026-12-04-journal-quota-v38';
+ async function backup(env,account) {
+   if(['durable','d1','kv'].includes(env.PERDE_STORE)&&env.ARCHIVE_STORE)return archiveStub(env).fetch('https://archive.internal/backup?user='+encodeURIComponent(account.id));
+   const [marks,ratings,preferences]=await Promise.all([
+@@ -100,7 +101,13 @@
+         response=await snapshotBrowse(request,env);
+         if(!response)response=await application.fetch(trusted(request,account),{...env,DB:householdDatabase(env.DB,account.id)},ctx);
+       }
+-      else if(path==='/api/catalog'&&request.method==='GET'&&/^search\/(movie|tv)$/.test(url.searchParams.get('path')||''))response=await supplementalSearch(request,env,r=>application.fetch(trusted(r,account),{...env,DB:householdDatabase(env.DB,account.id)},ctx));
++      else if(path==='/api/catalog'&&request.method==='GET'&&/^search\/(movie|tv)$/.test(url.searchParams.get('path')||'')){
++        const localMarks=url.searchParams.get('perde_use_local_marks')==='1';
++        const searchUrl=new URL(request.url);
++        if(localMarks)searchUrl.searchParams.set('include_hidden','1');
++        response=await supplementalSearch(new Request(searchUrl,request),env,r=>application.fetch(trusted(r,account),{...env,DB:householdDatabase(env.DB,account.id)},ctx));
++        if(localMarks&&response.ok)response=json({...await response.json(),perde_marks_deferred:true});
++      }
+       else if(path==='/api/perde-imdb'&&request.method==='GET'){
+         const ids=(url.searchParams.get('items')||'').split(',');
+         if(ids.length>4||ids.some(id=>!/^(movie|tv)-\d{1,12}$/.test(id)))return json({error:'invalid_items'},400);
+@@ -125,6 +132,13 @@
+       }
+       else if(path==='/api/catalog'&&request.method==='GET'&&url.searchParams.get('path')==='discover/movie'&&/^runtime-(asc|desc)$/.test(url.searchParams.get('perde_sort')||''))response=await runtimeOrdered(request,env,ctx);
+       else if(path==='/api/catalog'&&request.method==='GET'&&/^discover\/(movie|tv)$/.test(url.searchParams.get('path')||'')&&(url.searchParams.has('with_runtime.gte')||url.searchParams.has('with_runtime.lte')))response=await runtimeDiscover(request,env,ctx);
++      else if(path==='/api/catalog'&&request.method==='GET'&&/^discover\/(movie|tv)$/.test(url.searchParams.get('path')||'')&&/^(primary_release_date|first_air_date)\.(asc|desc)$/.test(url.searchParams.get('sort_by')||'')){
++        response=await indexedChronology(request,env,bound=>{
++          const upstream=new URL(request.url);
++          if(bound)upstream.searchParams.delete('perde_cursor');
++          return chronological(trusted(new Request(upstream,request),account),{...env,DB:householdDatabase(env.DB,account.id)},bound);
++        });
++      }
+       else if(path==='/api/platforms'&&request.method==='GET') response=await platforms(request,env,ctx);
+       else if(path==='/api/catalog'&&request.method==='GET'&&/^(movie|tv)\/\d+$/.test(url.searchParams.get('path')||'')) {
+         const [type,id]=url.searchParams.get('path').split('/');response=json(await detail(env,type,Number(id),ctx));
+@@ -142,13 +156,19 @@
+         const rows=await env.DB.prepare('SELECT snapshot FROM catalog WHERE adult=0 ORDER BY detail_at DESC LIMIT 100').all();response=json({results:rows.results.map(x=>JSON.parse(x.snapshot))});
+       } else {
+         let applicationRequest=request;
+-        if(path==='/api/marks-bulk'&&request.method==='POST'){
++        const bulkPost=path==='/api/marks-bulk'&&request.method==='POST';
++        if(bulkPost){
+           const target=new URL(request.url);target.pathname='/api/marks';
+           applicationRequest=new Request(target,request);
+         }
+-        if(env.PERDE_STORE==='kv'){
++        const markWrite=request.method==='POST'&&(path==='/api/marks'||bulkPost);
++        if(env.PERDE_STORE==='kv'&&!markWrite){
+           const route=new URL('https://archive.internal/dispatch');route.searchParams.set('target',applicationRequest.url);response=await archiveStub(env).fetch(new Request(route,trusted(applicationRequest,account)));
+-        } else response=await application.fetch(trusted(applicationRequest,account),{...env,DB:householdDatabase(env.DB,account.id)},ctx);
++        } else {
++          const internalRequest=trusted(applicationRequest,account);
++          if(bulkPost)internalRequest.headers.set('x-perde-bulk-session','1');
++          response=await application.fetch(internalRequest,{...env,DB:householdDatabase(env.DB,account.id)},ctx);
++        }
+       }
+       if(response.ok&&retainedCount){
+         const data=await response.json();if(Array.isArray(data.source_ids)){const ids=await filterCorrectedIds(env,data.source_ids,url.searchParams),rows=await env.DB.prepare("SELECT item_id,kind FROM marks WHERE user_id=? AND active=1 AND kind IN ('watched','hidden') AND item_id IN(SELECT value FROM json_each(?))").bind(ARCHIVE,JSON.stringify(ids)).all(),excluded=new Set(rows.results.filter(x=>x.kind==='hidden'||url.searchParams.get('hide_watched')==='1').map(x=>x.item_id));data.source_ids=ids;data.source_total_delta=ids.length;data.source_remaining_delta=ids.filter(id=>!excluded.has(id)).length}response=json(data);
+diff --git a/perde-daily/tests/bulk-marks.test.mjs b/perde-daily/tests/bulk-marks.test.mjs
+--- a/perde-daily/tests/bulk-marks.test.mjs
++++ b/perde-daily/tests/bulk-marks.test.mjs
+@@ -7,6 +7,36 @@
+ const vendor = await readFile(new URL('../vendor/application.mjs', import.meta.url), 'utf8');
+ const validators = vendor.slice(vendor.indexOf('function o12(e15)'), vendor.indexOf('async function s12()'));
+ const endpoint = vendor.slice(vendor.indexOf('async function c11(n27)'), vendor.indexOf('var i12, a12;'));
++
++test('an invalid title does not block the rest of a bulk operation',async()=>{
++  const app=await readFile(new URL('../public/app.js',import.meta.url),'utf8');
++  const start=app.indexOf('async function submitBulkMarkGroups(');
++  const fetch=async(_path,options)=>{
++    const {ops}=JSON.parse(options.body);
++    return ops.includes('bad')?Response.json({error:'invalid_item'},{status:400}):Response.json({changed:[]});
++  };
++  const run=vm.runInNewContext(app.slice(start)+'\nsubmitBulkMarkGroups',{fetch});
++  const accepted=[],rejected=[];
++  await run(['a','bad','b'],'owner',group=>accepted.push(...group),rejected);
++  assert.deepEqual(accepted,['a','b']);
++  assert.deepEqual(rejected,['bad']);
++});
++
++test('320 selected titles finish in two groups after a temporary failure',async()=>{
++ const app=await readFile(new URL('../public/app.js',import.meta.url),'utf8');
++ const requests=[];
++ const fetch=async(_path,options)=>{
++  const {ops}=JSON.parse(options.body);
++  requests.push(ops.length);
++  return requests.length===1?new Response('',{status:503}):Response.json({changed:[]});
++ };
++ const run=vm.runInNewContext(app.slice(app.indexOf('async function submitBulkMarkGroups('))+'\nsubmitBulkMarkGroups',{fetch,setTimeout});
++ const ids=Array.from({length:320},(_,index)=>index),accepted=[],rejected=[],unconfirmed=[];
++ await run(ids,undefined,group=>accepted.push(...group),rejected,unconfirmed);
++ assert.deepEqual(requests,[160,160,160]);
++ assert.deepEqual(accepted,ids);
++ assert.deepEqual([...rejected,...unconfirmed],[]);
++});
+ 
+ test('bulk changes preserve existing records and undo rejects a newer change', async () => {
+   const db = new DatabaseSync(':memory:');
+diff --git a/perde-daily/tests/chronology-batches.test.mjs b/perde-daily/tests/chronology-batches.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/perde-daily/tests/chronology-batches.test.mjs
+@@ -0,0 +1,79 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import vm from 'node:vm';
++
++test('chronological browsing skips hidden pages without advancing past a failed page',async()=>{
++ const source=fs.readFileSync(new URL('../vendor/application.mjs',import.meta.url),'utf8');
++ const code=source.slice(source.indexOf('async function chronological('),source.indexOf('// perde-cloudflare/src/static-index.mjs'));
++ const visited=[];
++ const context=vm.createContext({URL,URLSearchParams,
++  allowed:['sort_by','primary_release_date.gte','primary_release_date.lte'],
++  json2:(body,status=200)=>Response.json(body,{status}),
++  applyWatchDiscovery(){},
++  async tmdbFetch(url){
++   const page=Number(url.searchParams.get('page'));
++   visited.push(page);
++   assert.equal(url.searchParams.get('primary_release_date.gte'),'1800-01-01');
++   if(page===4)return Response.json(null,{status:503});
++   return Response.json({page,total_results:30,total_pages:30,results:[{id:page,release_date:'1896-01-01'}]});
++  },
++  cachedTitles:async rows=>rows
++ });
++ const run=vm.runInContext(code+'\nchronological',context);
++ const response=await run(new Request('https://test.invalid/api/catalog?path=discover/movie&sort_by=primary_release_date.asc'),{
++  TMDB_API_KEY:'stub',
++  DB:{prepare:()=>({bind:(_account,_hide,ids)=>({all:()=>({results:JSON.parse(ids).map(item_id=>({item_id}))})})})}
++ });
++ const data=await response.json();
++ assert.equal(response.status,200);
++ assert.deepEqual(data.results,[]);
++ assert.deepEqual(visited,[1,2,3,4,5,6,7]);
++ assert.equal(JSON.parse(data.perde_cursor).page,4);
++ assert.equal(data.perde_has_more,true);
++});
++
++test('saved initial position is reused unless a title may have become visible',async()=>{
++ const source=fs.readFileSync(new URL('../vendor/application.mjs',import.meta.url),'utf8');
++ const code=source.slice(source.indexOf('async function chronological('),source.indexOf('// perde-cloudflare/src/static-index.mjs'));
++ const pages=[];
++ const run=vm.runInNewContext(code+'\nchronological',{
++  URL,URLSearchParams,allowed:['sort_by'],
++  json2:(data,status=200)=>Response.json(data,{status}),
++  applyWatchDiscovery(){},
++  cachedTitles:async rows=>rows,
++  async tmdbFetch(url){
++   const page=Number(url.searchParams.get('page'));
++   pages.push(page);
++   return Response.json({page,total_results:20,total_pages:20,results:[{id:page,release_date:'1915-01-01'}]});
++  }
++ });
++ const cursor={version:1,signature:'sort_by=primary_release_date.asc|null|null|null|null',page:12,bound:null,total:20,
++  done:false,revision:41,day:new Date().toISOString().slice(0,10),account:'owner'};
++ async function check(revision,account,position,restored=false){
++  const params=new URLSearchParams({path:'discover/movie',sort_by:'primary_release_date.asc',perde_save_position:'1',
++   perde_saved_cursor:JSON.stringify(position)});
++  const response=await run(new Request('https://test.invalid/api/catalog?'+params,{headers:{'oai-authenticated-user-id':account}}),{
++   TMDB_API_KEY:'stub',DB:{prepare:sql=>({bind:()=>({first:()=>{
++    if(sql.includes('AS restored'))return restored?{restored:1}:null;
++    if(revision===null)throw Error('revision unavailable');
++    return {revision};
++   },all:()=>({results:[]})})})}
++  });
++  assert.equal(response.status,200);
++  return response.json();
++ }
++ await check(41,'owner',cursor);
++ await check(42,'owner',cursor);
++ await check(41,'other',cursor);
++ await check(41,'owner',{...cursor,day:'2020-01-01'});
++ await check(null,'owner',cursor);
++ const finished=await check(41,'owner',{...cursor,done:true});
++ assert.deepEqual(finished.results,[]);
++ assert.equal(finished.perde_scanned,0);
++ assert.equal(finished.perde_has_more,false);
++ assert.ok(finished.perde_terminal_checkpoint);
++ await check(42,'owner',{...cursor,done:true});
++ await check(42,'owner',{...cursor,done:true},true);
++ assert.deepEqual(pages,[12,12,1,1,1,1]);
++});
+diff --git a/perde-daily/tests/chronology-index.test.mjs b/perde-daily/tests/chronology-index.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/perde-daily/tests/chronology-index.test.mjs
+@@ -0,0 +1,24 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {indexedChronology} from '../src/chronology-index.mjs';
++
++test('the inclusive date index honours adult and hidden selections with one mark lookup',async()=>{
++ const rows=[
++  {id:1,release_date:'1921-01-01',adult:false},
++  {id:2,release_date:'1921-01-02',adult:true},
++  {id:3,release_date:'1921-01-03',adult:false},
++ ];
++ let reads=0;
++ const env={ASSETS:{async fetch(request){
++  if(!request.url.endsWith('film-chronology-inclusive.json'))return new Response(null,{status:404});
++  return Response.json({version:1,includes_adult:true,start:'1800-01-01',through:'1922-01-01',rows});
++ }},DB:{prepare(){return{bind(){return{async all(){reads++;return{results:[{item_id:'movie-1'}]}}}}}}}};
++ const base='https://perde.invalid/?path=discover/movie&sort_by=primary_release_date.asc&primary_release_year=1921&include_adult=';
++ const fallback=()=>{throw Error('the indexed year should not call TMDB')};
++ for(const [adult,ids] of [[true,[2,3]],[false,[3]]]){
++  const data=await (await indexedChronology(new Request(base+adult),env,fallback)).json();
++  assert.deepEqual(data.results.map(row=>row.id),ids);
++  assert.equal(data.perde_has_more,false);
++ }
++ assert.equal(reads,2);
++});
+diff --git a/perde-daily/tests/durable-journal.test.mjs b/perde-daily/tests/durable-journal.test.mjs
+--- a/perde-daily/tests/durable-journal.test.mjs
++++ b/perde-daily/tests/durable-journal.test.mjs
+@@ -63,3 +63,34 @@
+   assert.equal((await a.prepare('SELECT COUNT(*) AS n FROM marks').first()).n,0);assert.equal(f.persistent.prepare('SELECT COUNT(*) AS n FROM perde_durable_journal').get().n,0);
+  }finally{f.persistent.close()}
+ });
++
++test('cold restarts read only journals newer than the verified checkpoint',async()=>{
++ const f=fixture();try{
++  const seed=new SQL.Database();seed.run(schema.join(';'));
++  const oldCheckpoint=Buffer.from(gzipSync(seed.export())).toString('base64');
++  seed.close();const key='archive.sqlite.b64gz';
++  f.kv.values.set(key,oldCheckpoint);f.kv.metadata.set(key,{checkpointAt:Date.now()-16*60000});
++  const namespace=f.open();
++  const sql='INSERT INTO marks VALUES(?,?,?,?,?,?)';
++  const args=n=>['perde-household','hidden','movie-'+n,JSON.stringify({id:'movie-'+n}),1,n];
++  for(let n=0;n<1000;n++){
++   const at=Date.now(),id='journal/'+String(at).padStart(13,'0')+'-'+String(n).padStart(4,'0');
++   await namespace.put(id,JSON.stringify({at,statements:[{sql,params:args(n)}]}),{metadata:{at}});
++  }
++  const writer=memoryDatabase(namespace,initSQL,wasm);await writer.ready;
++  await writer.prepare(sql).bind(...args(1000)).run();
++  assert.equal(writer.stats.snapshotWrites,1);
++  const newCheckpoint=f.kv.values.get(key),newMetadata=f.kv.metadata.get(key);
++  assert.equal(newMetadata.journalCoverage.through,1001);
++  await writer.prepare(sql).bind(...args(1001)).run();
++  const restarted=f.open(),db=memoryDatabase(restarted,initSQL,wasm);await db.ready;
++  assert.equal((await db.prepare('SELECT COUNT(*) AS n FROM marks').first()).n,1002);
++  assert.equal(db.stats.journalReplayed,1);
++  assert.ok(restarted.stats.rowsRead<20,'cold reads: '+restarted.stats.rowsRead);
++  // Rolling back to an older checkpoint must replay the entire remaining journal.
++  f.kv.values.set(key,oldCheckpoint);f.kv.metadata.set(key,{checkpointAt:Date.now()});
++  const recovered=memoryDatabase(f.open(),initSQL,wasm);await recovered.ready;
++  assert.equal((await recovered.prepare('SELECT COUNT(*) AS n FROM marks').first()).n,1002);
++  f.kv.values.set(key,newCheckpoint);f.kv.metadata.set(key,newMetadata);
++ }finally{f.persistent.close()}
++});
+diff --git a/perde-daily/tests/empty-page-continuation.test.mjs b/perde-daily/tests/empty-page-continuation.test.mjs
+--- a/perde-daily/tests/empty-page-continuation.test.mjs
++++ b/perde-daily/tests/empty-page-continuation.test.mjs
+@@ -6,19 +6,28 @@
+ const app = await fs.readFile(new URL('../public/perde-app.js', import.meta.url), 'utf8');
+ 
+ test('shipped discovery follows its source cursor after an empty filtered page', async () => {
+-  const start = app.indexOf('const arrays=await Promise.all(types.map');
+-  const end = app.indexOf('\n  if(n!==request)', start);
++  const start = app.indexOf('const chronologyShown=new Set()');
++  const end = app.indexOf('\nasync function refresh(', start);
+   assert.ok(start >= 0 && end > start);
+   const responses = [
+     {page: 1, total_pages: 1, total_results: 0, count_pending: true, results: [], perde_cursor: 'next', perde_has_more: true},
+     {page: 2, total_pages: 1, total_results: 0, count_pending: true, results: [{id: 7}], perde_cursor: null, perde_has_more: false}
+   ];
+   const received = [];
+-  const context = vm.createContext({types: ['tv'], f: {}, nextPages: {tv: 1}, perdeSourceCursors: {tv: null},
+-    window: {PerdeFeatures: {duration: () => ({})}}, signal: undefined,
++  let transientFailure=true;
++  const context = vm.createContext({syncReady:true,request:1, nextPages: {tv: 1}, perdeSourceCursors: {tv: null},
++    window: {PerdeFeatures: {duration: () => ({})}}, signal: undefined, setTimeout:callback=>queueMicrotask(callback),
+     $: () => ({checked: false}), filtersApi: {params: () => ({})}, normalize: row => row,
+-    api: async (path, params) => {received.push(params); return responses.shift();}});
+-  const run = () => vm.runInContext('(async()=>{' + app.slice(start, end) + ';return arrays})()', context);
++    api: async (path, params) => {
++      received.push({...params});
++      if(transientFailure){
++        transientFailure=false;
++        const error=Error('upstream outage');error.status=502;throw error;
++      }
++      return responses.shift();
++    }});
++  vm.runInContext(app.slice(start,end),context);
++  const run = async () => [await vm.runInContext("readDiscoveryPage('tv',{},undefined,1)",context)];
+   const first = await run();
+   assert.equal(first[0].more, true);
+   assert.equal(first[0].countPending, true);
+@@ -26,7 +35,8 @@
+   assert.equal(context.perdeSourceCursors.tv, 'next');
+   context.nextPages.tv = 2;
+   const second = await run();
+-  assert.equal(received[1].perde_cursor, 'next');
++  assert.deepEqual(received[0],received[1]);
++  assert.equal(received[2].perde_cursor, 'next');
+   assert.equal(second[0].more, false);
+   assert.equal(second[0].rows[0].id, 7);
+ });
+@@ -39,7 +49,7 @@
+   const $ = id => nodes[id] ||= {value: '', checked: false, hidden: false, textContent: '', innerHTML: ''};
+   $('#sort').value = 'popular';
+   const timers = [], calls = [];
+-  const context = vm.createContext({$, AbortController, URLSearchParams, Set, Map,
++  const context = vm.createContext({$, AbortController, URLSearchParams, Set, Map, document:{hidden:false},
+     catalogBusy: false, hasMore: false, catalogError: false, fullAbort: null, request: 0,
+     indexCursor: null, detailGeneration: 1, countRequestGeneration: 1, countAbort: null,
+     archiveCountsCompleteGeneration: -1, items: [], fastCapped: false, watched: {}, hiddenItems: {},
+@@ -61,6 +71,10 @@
+   assert.match($('#grid').innerHTML, /aranıyor/);
+   timers[0]();
+   assert.deepEqual(calls, [true]);
++  context.document.hidden=true;
++  timers[0]();
++  assert.deepEqual(calls, [true]);
++  context.document.hidden=false;
+   context.request++;
+   timers[0]();
+   assert.deepEqual(calls, [true]);
+diff --git a/perde-daily/tests/runtime.test.mjs b/perde-daily/tests/runtime.test.mjs
+--- a/perde-daily/tests/runtime.test.mjs
++++ b/perde-daily/tests/runtime.test.mjs
+@@ -48,3 +48,54 @@
+   }
+  }finally{globalThis.fetch=previous}
+ });
++
++test('single-minute duration sorting verifies every candidate before returning it',async()=>{
++ const {runtimeOrdered}=await import('../src/runtime.mjs');
++ const previous=globalThis.fetch;
++ const durations=[60,1,null,61,1];
++ globalThis.fetch=async input=>{
++  const url=new URL(input);
++  if(url.pathname.endsWith('/discover/movie')){
++   assert.equal(url.searchParams.get('with_runtime.gte'),'1');
++   assert.equal(url.searchParams.get('with_runtime.lte'),'1');
++   return Response.json({results:durations.map((_,index)=>({id:index+1})),total_results:5,total_pages:1});
++  }
++  const id=Number(url.pathname.split('/').at(-1));
++  return Response.json({id,runtime:durations[id-1]});
++ };
++ const env={TMDB_API_KEY:'test',DB:{prepare(){return{bind(){return this},async all(){return{results:[]}}}}}},ctx={waitUntil(){}};
++ try{
++  for(const sort of ['runtime-asc','runtime-desc']){
++   const url=new URL('https://test.invalid/api/catalog?with_runtime.gte=1&with_runtime.lte=1');
++   url.searchParams.set('perde_sort',sort);
++   const first=await (await runtimeOrdered(new Request(url),env,ctx)).json();
++   assert.deepEqual(first.results.map(row=>[row.id,row.runtime]),[[2,1]]);
++   url.searchParams.set('perde_cursor',first.perde_cursor);
++   const next=await (await runtimeOrdered(new Request(url),env,ctx)).json();
++   assert.deepEqual(next.results.map(row=>[row.id,row.runtime]),[[5,1]]);
++   assert.equal(next.perde_has_more,false);
++  }
++ }finally{globalThis.fetch=previous}
++});
++
++test('year-ordered duration filter advances to the second source page without changing the date range',async()=>{
++ const original=globalThis.fetch,requests=[];
++ globalThis.fetch=async target=>{
++  const url=new URL(target);
++  if(!url.pathname.includes('/discover/'))return Response.json({id:Number(url.pathname.split('/').at(-1)),runtime:1,genres:[]});
++  const page=Number(url.searchParams.get('page'));
++  requests.push([page,url.searchParams.get('primary_release_date.gte')]);
++  return Response.json({page,total_pages:2,total_results:2,results:[{id:page,release_date:'193'+page+'-01-01'}]});
++ };
++ const env={TMDB_API_KEY:'test',DB:{prepare(){return{bind(){return this},async all(){return{results:[]}}}}}},ctx={waitUntil(){}};
++ const url=new URL('https://test.invalid/api/catalog?path=discover/movie&with_runtime.gte=1&with_runtime.lte=1&sort_by=primary_release_date.asc&primary_release_date.gte=1930-01-01');
++ try{
++  const first=await(await runtimeDiscover(new Request(url),env,ctx)).json();
++  assert.deepEqual(first.results.map(row=>row.id),[1]);
++  url.searchParams.set('perde_cursor',first.perde_cursor);
++  const next=await(await runtimeDiscover(new Request(url),env,ctx)).json();
++  assert.deepEqual(next.results.map(row=>row.id),[2]);
++  assert.equal(next.perde_has_more,false);
++  assert.deepEqual(requests,[[1,'1930-01-01'],[2,'1930-01-01']]);
++ }finally{globalThis.fetch=original}
++});
+diff --git a/perde-daily/tests/search-progress.test.mjs b/perde-daily/tests/search-progress.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/perde-daily/tests/search-progress.test.mjs
+@@ -0,0 +1,61 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import fs from 'node:fs';
++import vm from 'node:vm';
++import {supplementalSearch} from '../src/supplemental-search.mjs';
++
++test('title search skips platform details and database lookups without a platform filter',async()=>{
++  const requests=[];
++  const data={results:[{id:17,title:'Sample'}],total_results:1,total_pages:1};
++  const response=await supplementalSearch(new Request('https://test.invalid/api/catalog?path=search/movie&query=Sample'),{
++    ASSETS:{async fetch(request){requests.push(new URL(request.url).pathname);return new Response(null,{status:404});}},
++    DB:{prepare(){throw Error('Unexpected database read');}}
++  },async()=>Response.json(data));
++  assert.deepEqual(await response.json(),data);
++  assert.deepEqual(requests,['/catalogue/supplemental-search-7361.json']);
++});
++
++test('hidden supplemental hits skip availability and detail loads',async()=>{
++  const calls=[];
++  const response=await supplementalSearch(new Request('https://test.invalid/api/catalog?path=search/movie&query=Sample'),{
++    ASSETS:{async fetch(request){
++      const path=new URL(request.url).pathname;
++      calls.push(path);
++      assert.equal(path,'/catalogue/supplemental-search-7361.json');
++      return Response.json([{id:17,media_type:'movie',title:'Sample'}]);
++    }},
++    DB:{prepare(){return {bind:(user,ids)=>({all:()=>{
++      assert.equal(user,'perde-household');
++      assert.deepEqual(JSON.parse(ids),['movie-17']);
++      return {results:[{item_id:'movie-17'}]};
++    }})};}}
++  },async()=>Response.json({results:[],total_results:0,total_pages:0}));
++  assert.deepEqual((await response.json()).results,[]);
++  assert.equal(calls.length,1);
++});
++
++test('a movie is rendered while the TV request is pending and survives its failure',async()=>{
++  const source=fs.readFileSync(new URL('../public/app.js',import.meta.url),'utf8');
++  const fn=source.slice(source.indexOf('async function refreshSearch('),source.indexOf("\ndocument.querySelectorAll('[data-searchmode]')"));
++  const nodes=new Map(),rendered=[];
++  let completeTV;
++  const tv=new Promise((resolve,reject)=>{completeTV=reject;});
++  const ctx=vm.createContext({
++    AbortController,AbortSignal,request:0,searchAbort:null,searchPageState:null,items:[],
++    catalogBusy:false,catalogError:false,hasMore:false,catalogTotals:0,scrollPager:null,
++    currentFilters:()=>({query:'Sample'}),selectedTypes:()=>['movie','tv'],
++    api:async path=>path.endsWith('movie')?{results:[{id:17}],total_results:1,total_pages:1}:tv,
++    normalize:(x,type)=>({id:type+'-'+x.id}),
++    $:id=>{if(!nodes.has(id))nodes.set(id,{});return nodes.get(id);},
++    render:()=>rendered.push(ctx.items.map(item=>item.id).join())
++  });
++  const result=vm.runInContext(fn+'\nrefreshSearch()',ctx);
++  await new Promise(resolve=>setImmediate(resolve));
++  assert.ok(rendered.includes('movie-17'));
++  assert.equal(ctx.catalogBusy,true);
++  completeTV(Error('upstream timeout'));
++  await result;
++  assert.equal(ctx.items[0].id,'movie-17');
++  assert.equal(ctx.catalogError,true);
++  assert.equal(nodes.get('#retryCatalog').hidden,false);
++});
+diff --git a/perde-daily/tests/sync-budget.test.mjs b/perde-daily/tests/sync-budget.test.mjs
+--- a/perde-daily/tests/sync-budget.test.mjs
++++ b/perde-daily/tests/sync-budget.test.mjs
+@@ -1,7 +1,7 @@
+ import test from 'node:test';import assert from 'node:assert/strict';import fs from 'node:fs/promises';import vm from 'node:vm';
+ const source=await fs.readFile(new URL('../public/app.js',import.meta.url),'utf8');
+ function declaration(name){const start=source.indexOf('function '+name+'(');assert.ok(start>=0);const body=source.indexOf('{',start);let depth=0,quote='',escaped=false;for(let i=body;i<source.length;i++){const c=source[i];if(quote){if(escaped)escaped=false;else if(c==='\\')escaped=true;else if(c===quote)quote='';continue}if(c==='"'||c==="'"||c==='`'){quote=c;continue}if(c==='{')depth++;if(c==='}'&&--depth===0)return (source.slice(start-6,start)==='async '?'async ':'')+source.slice(start,i+1);}throw Error('Unclosed '+name)}
+-function fixture(){const values=new Map(),timers=new Map(),calls=[];let timerId=0;const ctx=vm.createContext({watched:{},hiddenItems:{},wishlist:{},baseline:{watched:{},hidden:{},wishlist:{}},pendingOps:[],syncReady:true,syncBusy:false,syncUser:{id:'test-user'},syncTimer:null,libraryStatsRequest:0,structuredClone,window:{},responseCache:{clear(){}},perdeUpdateCountsAfterMarks(){},syncMessage(){},loadLibraryStats(){},localStorage:{getItem:k=>values.get(k)||null,setItem:(k,v)=>values.set(k,v),removeItem:k=>values.delete(k)},setTimeout:fn=>{timers.set(++timerId,fn);return timerId},clearTimeout:id=>timers.delete(id),checkedFetch:async(url,options)=>{calls.push(JSON.parse(options.body));return{ok:true}}});
++function fixture(){const values=new Map(),timers=new Map(),calls=[];let timerId=0;const ctx=vm.createContext({watched:{},hiddenItems:{},wishlist:{},baseline:{watched:{},hidden:{},wishlist:{}},pendingOps:[],syncReady:true,syncBusy:false,syncUser:{id:'test-user'},syncTimer:null,syncRetryDelay:1000,libraryStatsRequest:0,structuredClone,AbortSignal,window:{},responseCache:{clear(){}},perdeUpdateCountsAfterMarks(){},syncMessage(){},loadLibraryStats(){},localStorage:{getItem:k=>values.get(k)||null,setItem:(k,v)=>values.set(k,v),removeItem:k=>values.delete(k)},setTimeout:fn=>{timers.set(++timerId,fn);return timerId},clearTimeout:id=>timers.delete(id),checkedFetch:async(url,options)=>{calls.push(JSON.parse(options.body));return{ok:true}}});
+  for(const name of ['cache','scheduleSync','flushSync','save','saveOne','queueMarkSave'])vm.runInContext(declaration(name),ctx);
+  return{ctx,values,timers,calls,mark(id){ctx.watched[id]={id};vm.runInContext('saveOne('+JSON.stringify(id)+',['+JSON.stringify('watched')+'])',ctx)}};
+ }
+@@ -11,7 +11,7 @@
+  assert.equal(f.calls.length,0);assert.equal(f.timers.size,1);
+  assert.equal(JSON.parse(f.values.get('perde-account-test-user')).pending.length,120);
+  await vm.runInContext('flushSync()',f.ctx);
+- assert.deepEqual(f.calls.map(x=>x.ops.length),[100,20]);assert.equal(f.timers.size,0);
++ assert.deepEqual(f.calls.map(x=>x.ops.length),[40,40,40]);assert.equal(f.timers.size,0);
+  assert.equal(JSON.parse(f.values.get('perde-account-test-user')).pending.length,0);
+ });
+ 
+@@ -19,6 +19,11 @@
+  const f=fixture();f.ctx.checkedFetch=async()=>{throw Error('offline')};f.mark('tv-1');
+  await vm.runInContext('flushSync()',f.ctx);
+  assert.equal(f.ctx.pendingOps.length,1);assert.equal(JSON.parse(f.values.get('perde-account-test-user')).pending[0].item.id,'tv-1');
++ assert.equal(f.timers.size,1);
++ f.ctx.checkedFetch=async()=>({ok:true});
++ const [timer,retry]=f.timers.entries().next().value;f.timers.delete(timer);retry();
++ await new Promise(resolve=>setImmediate(resolve));
++ assert.equal(f.ctx.pendingOps.length,0);assert.equal(f.ctx.syncRetryDelay,1000);
+ });
+ 
+ test('large full-archive caches are replaced only after the pending queue was stored',()=>{
+diff --git a/perde-daily/tests/test_daily_catalog.py b/perde-daily/tests/test_daily_catalog.py
+--- a/perde-daily/tests/test_daily_catalog.py
++++ b/perde-daily/tests/test_daily_catalog.py
+@@ -1,8 +1,22 @@
+ import gzip,importlib.util,json,pathlib,struct,tempfile,unittest
++from unittest.mock import patch
+ spec=importlib.util.spec_from_file_location('daily_catalog',pathlib.Path(__file__).parents[1]/'scripts/daily_catalog.py');daily=importlib.util.module_from_spec(spec);spec.loader.exec_module(daily)
+ TEMP_ROOT=pathlib.Path(__file__).parents[1]/'work/test-temp'
+ TEMP_ROOT.mkdir(parents=True,exist_ok=True)
+ class PublicSnapshotTests(unittest.TestCase):
++    def test_missing_adult_export_uses_a_complete_previous_day(self):
++        def source(url,path):
++            if '12_04_2026' in url:
++                raise daily.urllib.error.HTTPError(url,403,'Unavailable',None,None)
++            return {'url':url}
++        with patch.object(daily,'download',side_effect=source) as download:
++            date,inputs,sources=daily.download_tmdb_exports(daily.dt.date(2026,12,4),TEMP_ROOT)
++        self.assertEqual(date,'2026-12-03')
++        self.assertEqual(download.call_count,5)
++        self.assertEqual([(kind,adult) for kind,adult,_ in inputs],
++                         [('movie',False),('movie',True),('tv',False),('tv',True)])
++        self.assertTrue(all('12_03_2026' in item['url'] for item in sources))
++
+     def test_catalogue_membership_sorting_and_adult_flags(self):
+         with tempfile.TemporaryDirectory(dir=TEMP_ROOT) as temp:
+             root=pathlib.Path(temp);assert root.resolve().is_relative_to(TEMP_ROOT.resolve());source=root/'movie.gz'
+diff --git a/perde-daily/tests/test_daily_chronology_index.py b/perde-daily/tests/test_daily_chronology_index.py
+new file mode 100644
+--- /dev/null
++++ b/perde-daily/tests/test_daily_chronology_index.py
+@@ -0,0 +1,30 @@
++import pathlib,sys,unittest
++sys.path.insert(0,str(pathlib.Path(__file__).resolve().parents[1]/'scripts'))
++from chronology_index import extend_index
++
++class ChronologyIndexTests(unittest.TestCase):
++    def test_inclusive_index_rejects_pages_without_adult_classification(self):
++        class Source:
++            def get(self, path, params, *, attempts):
++                self.include_adult = params['include_adult']
++                return {'total_pages': 1, 'results': [{'id': 1, 'release_date': '1890-01-01'}]}
++        source = Source()
++        result = extend_index(source, None, '2026-12-04', limit=1, include_adult=True)
++        self.assertEqual(source.include_adult, 'true')
++        self.assertTrue(result['paused'])
++        self.assertEqual(result['rows'], [])
++
++    def test_resumes_next_day_and_does_not_repeat_a_same_day_batch(self):
++        class Source:
++            def __init__(self):self.pages=[]
++            def get(self,path,params,*,attempts):
++                page=params['page']
++                self.pages.append(page)
++                return {'total_pages':3,'results':[{'id':page,'release_date':f'1890-01-0{page}'}]}
++        source=Source()
++        first=extend_index(source,None,'2026-12-02',limit=1)
++        same=extend_index(source,first,'2026-12-02',limit=1)
++        later=extend_index(source,same,'2026-12-03',limit=1)
++        self.assertEqual(source.pages,[1,2])
++        self.assertEqual(later['through'],'1890-01-02')
++        self.assertEqual([row['id'] for row in later['rows']],[1,2])
+diff --git a/perde-daily/vendor/application.mjs b/perde-daily/vendor/application.mjs
+--- a/perde-daily/vendor/application.mjs
++++ b/perde-daily/vendor/application.mjs
+@@ -7193,7 +7193,7 @@
+       i19.cast = [...new Map(i19.cast.filter((e17) => [`movie`, `tv`].includes(e17.media_type) && (f14.searchParams.get(`include_adult`) === `true` || !e17.adult)).map((e17) => [e17.media_type + `-` + e17.id, e17])).values()].sort((e17, t15) => Number(t15.popularity || 0) - Number(e17.popularity || 0)), i19.provider_total_credits = i19.cast.length, i19.provider_has_more = e16 * 40 < i19.cast.length, i19.cast = i19.cast.slice((e16 - 1) * 40, e16 * 40);
+     }
+     let a20 = f14.searchParams.get(`with_origin_country`) || ``, o20 = f14.searchParams.get(`primary_release_year`) || f14.searchParams.get(`first_air_date_year`) || ``, u16 = f14.searchParams.get(`with_original_language`) || ``, p15 = f14.searchParams.get(`country_mode`) === `exclusive` ? `exclusive` : `inclusive`;
+-    return Array.isArray(i19.results) && [`movie`, `tv`].includes(h14[1]) && ((h14[0] === `search` ? a20 || o20 || u16 : a20) ? (i19.results = await r13(i19.results, h14[1], m15, env2.DB, { country: a20, year: o20, language: u16, countryMode: p15 }), i19.verified_metadata = true) : i19.results = await t11(i19.results, h14[1], env2.DB)), Array.isArray(i19.cast) && (a20 || o20 || u16 || f14.searchParams.get(`include_imdb`) === `true`) && (i19.cast = await r13(i19.cast, ``, m15, env2.DB, { country: a20, year: o20, language: u16, countryMode: p15 }), i19.verified_metadata = true), h14[0] === `search` && Array.isArray(i19.results) && [`movie`, `tv`].includes(h14[1]) && (i19.results = await d9(i19.results, h14[1], f14.searchParams, m15, env2.DB)), Array.isArray(i19.cast) && (i19.cast = await d9(i19.cast, ``, f14.searchParams, m15, env2.DB)), Response.json(i19, { headers: { "Cache-Control": `private, no-store` } });
++    return Array.isArray(i19.results) && [`movie`, `tv`].includes(h14[1]) && ((h14[0] === `search` ? a20 || o20 || u16 : a20) ? (i19.results = await r13(i19.results, h14[1], m15, env2.DB, { country: a20, year: o20, language: u16, countryMode: p15 }), i19.verified_metadata = true) : i19.results = await t11(i19.results, h14[1], h14[0]==="search" && f14.searchParams.get("perde_use_local_marks")==="1" ? null : env2.DB)), Array.isArray(i19.cast) && (a20 || o20 || u16 || f14.searchParams.get(`include_imdb`) === `true`) && (i19.cast = await r13(i19.cast, ``, m15, env2.DB, { country: a20, year: o20, language: u16, countryMode: p15 }), i19.verified_metadata = true), h14[0] === `search` && Array.isArray(i19.results) && [`movie`, `tv`].includes(h14[1]) && (i19.results = await d9(i19.results, h14[1], f14.searchParams, m15, env2.DB)), Array.isArray(i19.cast) && (i19.cast = await d9(i19.cast, ``, f14.searchParams, m15, env2.DB)), Response.json(i19, { headers: { "Cache-Control": `private, no-store` } });
+   } catch {
+     return Response.json({ error: `catalog_unavailable` }, { status: 502 });
+   }
+@@ -7607,7 +7607,9 @@
+   } catch {
+     return a12({ error: `invalid_json` }, 400);
+   }
+-  if (s18?.userId !== i19.userId) return a12({ error: `account_changed` }, 409);
++  const sessionActivation = s18?.onlyIfInactive === true && s18.undoChecked !== true &&
++    s18.userId === undefined && n27.headers.get("x-perde-bulk-session") === "1";
++  if (!sessionActivation && s18?.userId !== i19.userId) return a12({ error: `account_changed` }, 409);
+   if (!Array.isArray(s18.ops) || s18.ops.length > 200) return a12({ error: `invalid_ops` }, 400);
+   for (let e15 of s18.ops) if (!e15 || ![`watched`, `hidden`, `wishlist`].includes(e15.kind) || typeof e15.active != `boolean` || !o12(e15.item)) return a12({ error: `invalid_item` }, 400);
+   if (s18.onlyIfInactive === true || s18.undoChecked === true) {
+@@ -7616,11 +7618,20 @@
+     if (!s18.ops.length) return a12({ ok: true, changed: [] });
+     await n19(env2.DB, i19);
+     const now = Date.now();
+-    const changed = await env2.DB.batch(s18.ops.map(op => undo
+-      ? env2.DB.prepare(`UPDATE marks SET active=0,updated_at=MAX(?,COALESCE((SELECT MAX(updated_at)+1 FROM marks WHERE user_id=?),1)) WHERE user_id=? AND kind=? AND item_id=? AND active=1 AND updated_at=? AND data=? RETURNING item_id,updated_at`)
+-        .bind(now, i19.userId, i19.userId, op.kind, op.item.id, op.expectedUpdatedAt, JSON.stringify(op.item))
+-      : env2.DB.prepare(`INSERT INTO marks(user_id,kind,item_id,data,active,updated_at) VALUES(?,?,?,?,1,MAX(?,COALESCE((SELECT MAX(updated_at)+1 FROM marks WHERE user_id=?),1))) ON CONFLICT(user_id,kind,item_id) DO UPDATE SET data=excluded.data,active=1,updated_at=MAX(excluded.updated_at,marks.updated_at+1) WHERE marks.active=0 RETURNING item_id,updated_at`)
+-        .bind(i19.userId, op.kind, op.item.id, JSON.stringify(op.item), now, i19.userId)));
++    if(!undo){
++      const items=s18.ops.map(op=>[op.kind,op.item.id,JSON.stringify(op.item)]);
++      const statement=env2.DB.prepare(`INSERT INTO marks(user_id,kind,item_id,data,active,updated_at)
++        SELECT ?,json_extract(value,'$[0]'),json_extract(value,'$[1]'),json_extract(value,'$[2]'),1,
++          MAX(?,COALESCE((SELECT MAX(updated_at)+1 FROM marks WHERE user_id=?),1))
++        FROM json_each(?) WHERE true
++        ON CONFLICT(user_id,kind,item_id) DO UPDATE SET data=excluded.data,active=1,updated_at=excluded.updated_at
++        WHERE marks.active=0 RETURNING item_id,updated_at`)
++        .bind(i19.userId,now,i19.userId,JSON.stringify(items));
++      const [changed]=await env2.DB.batch([statement]);
++      return a12({ok:true,changed:changed?.results||[]});
++    }
++    const changed = await env2.DB.batch(s18.ops.map(op=>env2.DB.prepare(`UPDATE marks SET active=0,updated_at=MAX(?,COALESCE((SELECT MAX(updated_at)+1 FROM marks WHERE user_id=?),1)) WHERE user_id=? AND kind=? AND item_id=? AND active=1 AND updated_at=? AND data=? RETURNING item_id,updated_at`)
++        .bind(now, i19.userId, i19.userId, op.kind, op.item.id, op.expectedUpdatedAt, JSON.stringify(op.item))));
+     return a12({ ok: true, changed: changed.flatMap(result => result.results || []) });
+   }
+   return await n19(env2.DB, i19), s18.ops.length && await env2.DB.batch(s18.ops.map((e15) => env2.DB.prepare(`INSERT INTO marks(user_id,kind,item_id,data,active,updated_at) VALUES(?,?,?,?,?,MAX(?,COALESCE((SELECT MAX(updated_at)+1 FROM marks WHERE user_id=?),1))) ON CONFLICT(user_id,kind,item_id) DO UPDATE SET data=excluded.data,active=excluded.active,updated_at=excluded.updated_at`).bind(i19.userId, e15.kind, e15.item.id, JSON.stringify(e15.item), +!!e15.active, Date.now(), i19.userId))), a12({ ok: true });
+@@ -21472,7 +21483,7 @@
+     const r21 = await fetch(target, typeof AbortSignal !== "undefined" && AbortSignal.timeout ? { signal: AbortSignal.timeout(12e3) } : void 0);
+     if (r21.ok && cache) {
+       try {
+-        await cache.put(key3, new Response(r21.clone().body, { headers: { "Content-Type": "application/json", "Cache-Control": "public,max-age=120" } }));
++        await cache.put(key3, new Response(r21.clone().body, { headers: { "Content-Type": "application/json", "Cache-Control": "public,max-age=" + (options.maxAge || 120) } }));
+       } catch {
+       }
+     }
+@@ -21884,67 +21895,124 @@
+ // perde-cloudflare/src/chronology.mjs
+ var allowed = ["language", "include_adult", "sort_by", "vote_count.gte", "with_genres", "without_genres", "with_origin_country", "with_original_language", "primary_release_year", "first_air_date_year", "with_runtime.gte", "with_runtime.lte", "primary_release_date.gte", "primary_release_date.lte", "first_air_date.gte", "first_air_date.lte"];
+ var json2 = (d15, status = 200) => Response.json(d15, { status, headers: { "Cache-Control": "private,no-store" } });
+-async function chronological(request, env3) {
++async function chronological(request, env3, initialBound = null) {
+   const p14 = new URL(request.url).searchParams, type = (p14.get("path") || "").split("/")[1], sort = p14.get("sort_by") || "", descending = sort.endsWith(".desc");
+   if (!env3.TMDB_API_KEY) return json2({ error: "catalog_not_configured" }, 503);
+   if (!["movie", "tv"].includes(type)) return json2({ error: "invalid_type" }, 400);
+   const params = new URLSearchParams();
+   for (const [k10, v14] of p14) if (allowed.includes(k10)) params.set(k10, v14);
+   const signature = params.toString() + "|" + p14.get("providers") + "|" + p14.get("watch_access") + "|" + p14.get("perde_hide_watched") + "|" + p14.get("country_mode");
+-  let state = { version: 1, signature, page: 1, bound: null, total: null, done: false };
+-  if (p14.get("perde_cursor")) {
++  let state = { version: 1, signature, page: 1, bound: initialBound, total: null, done: false };
++  const cursor = p14.get("perde_cursor"), saved = !cursor && p14.get("perde_saved_cursor");
++  if (cursor || saved) {
+     try {
+-      const s18 = JSON.parse(p14.get("perde_cursor"));
++      const s18 = JSON.parse(cursor || saved);
+       if (s18.version !== 1 || s18.signature !== signature || !Number.isInteger(s18.page) || s18.page < 1 || s18.page > 500 || s18.bound !== null && !/^\d{4}-\d{2}-\d{2}$/.test(s18.bound)) throw Error();
+       state = s18;
+     } catch {
+-      return json2({ error: "invalid_cursor" }, 400);
++      if (cursor) return json2({ error: "invalid_cursor" }, 400);
+     }
+   }
+   const date = type === "movie" ? "primary_release_date" : "first_air_date", dateField = type === "movie" ? "release_date" : "first_air_date";
++  const year = params.get(type === "movie" ? "primary_release_year" : "first_air_date_year");
++  let rangeStart = params.get(date + ".gte") || "1800-01-01";
++  let rangeEnd = params.get(date + ".lte") || "9999-12-31";
++  if (/^\d{4}$/.test(year || "")) {
++    if (rangeStart < year + "-01-01") rangeStart = year + "-01-01";
++    if (rangeEnd > year + "-12-31") rangeEnd = year + "-12-31";
++  }
+   const collected = [];
+-  let scanned = 0;
++  let scanned = 0, marksDeferred = false;
+   try {
++    if (!cursor && p14.get("perde_save_position") === "1") {
++      const fresh = { version: 1, signature, page: 1, bound: initialBound, total: null, done: false };
++      const account = request.headers.get("oai-authenticated-user-id");
++      const day = (/* @__PURE__ */ new Date()).toISOString().slice(0, 10);
++      try {
++        const row = await env3.DB.prepare("SELECT MAX(updated_at) AS revision FROM marks WHERE user_id=?").bind(account).first();
++        const revision = row?.revision || 0;
++        const sameScan = saved && state.day === day && state.account === account && Number.isSafeInteger(state.revision) && state.revision <= revision;
++        let canResume = sameScan && state.revision === revision;
++        if (sameScan && !canResume) {
++          const restored = await env3.DB.prepare("SELECT 1 AS restored FROM marks WHERE user_id=? AND updated_at>? AND active=0 AND (kind='hidden' OR (kind='watched' AND ?=1)) LIMIT 1").bind(account, state.revision, p14.get("perde_hide_watched") === "1" ? 1 : 0).first();
++          canResume = !restored;
++        }
++        if (!canResume) {
++          state = { ...fresh, revision, day, account };
++        } else state.revision = revision;
++      } catch {
++        state = fresh;
++      }
++    }
+     for (let round = 0; round < 3 && !state.done && !collected.length; round++) {
+-      const u15 = new URL("https://api.themoviedb.org/3/discover/" + type);
+-      u15.search = new URLSearchParams(params).toString();
+-      u15.searchParams.set("api_key", env3.TMDB_API_KEY);
+-      u15.searchParams.set("page", String(state.page));
+-      const rangeStart = params.get(date + ".gte") || "1800-01-01", rangeEnd = params.get(date + ".lte") || "9999-12-31";
+-      u15.searchParams.set(date + ".gte", descending ? rangeStart : state.bound || rangeStart);
+-      u15.searchParams.set(date + ".lte", descending ? state.bound || rangeEnd : rangeEnd);
+-      if (type === "tv") u15.searchParams.set("include_null_first_air_dates", "false");
+-      applyWatchDiscovery(u15.searchParams, p14);
+-      const r21 = await tmdbFetch(u15);
+-      if (!r21.ok) return json2({ error: "catalog_unavailable" }, 502);
+-      const d15 = await r21.json();
+-      if (!Array.isArray(d15.results) || !Number.isFinite(d15.total_results) || !Number.isFinite(d15.total_pages)) throw Error("invalid_upstream");
+-      if (state.total === null) state.total = d15.total_results;
+-      const raw = d15.results;
+-      scanned += raw.length;
+-      if (d15.page >= d15.total_pages || !raw.length) state.done = true;
+-      else {
+-        const boundary = raw.at(-1)?.[dateField];
+-        if (!/^\d{4}-\d{2}-\d{2}$/.test(boundary || "")) throw Error("missing_date");
+-        if (boundary !== state.bound) {
++      const first = state.page;
++      const singlePage = cursor ? round === 2 : round === 0;
++      const width = singlePage ? 1 : Math.min(6, 501 - first);
++      const batch = await Promise.allSettled(Array.from({ length: width }, async (_15, offset) => {
++        const target = new URL("https://api.themoviedb.org/3/discover/" + type);
++        target.search = params.toString();
++        target.searchParams.set("api_key", env3.TMDB_API_KEY);
++        target.searchParams.set("page", String(first + offset));
++        target.searchParams.set(date + ".gte", descending ? rangeStart : state.bound || rangeStart);
++        target.searchParams.set(date + ".lte", descending ? state.bound || rangeEnd : rangeEnd);
++        if (type === "tv") target.searchParams.set("include_null_first_air_dates", "false");
++        applyWatchDiscovery(target.searchParams, p14);
++        const historical = year && Number(year) < (/* @__PURE__ */ new Date()).getUTCFullYear() - 1;
++        const response = await tmdbFetch(target, { maxAge: historical ? 21600 : 600 });
++        if (!response.ok) throw Error("catalog_unavailable");
++        const data = await response.json();
++        if (!Array.isArray(data.results) || !Number.isFinite(data.total_results) || !Number.isFinite(data.total_pages)) throw Error("invalid_upstream");
++        return data;
++      }));
++      const rows2 = [];
++      let interrupted = false;
++      for (const result of batch) {
++        if (result.status !== "fulfilled") {
++          interrupted = true;
++          break;
++        }
++        const data = result.value, page = state.page, raw = data.results;
++        if (state.total === null) state.total = data.total_results;
++        scanned += raw.length;
++        rows2.push(...raw.filter((row) => /^\d{4}-\d{2}-\d{2}$/.test(row[dateField] || "")));
++        if (page === 500 && raw.length && (data.total_pages > 500 || data.total_results > 1e4)) {
++          const boundary = [...raw].reverse().find((row) => /^\d{4}-\d{2}-\d{2}$/.test(row[dateField] || ""))?.[dateField];
++          if (!boundary || boundary === state.bound) return json2({ error: "date_bucket_limit", message: "Kaynak ayn\u0131 tarih i\xE7in sayfa s\u0131n\u0131r\u0131na ula\u015Ft\u0131." }, 503);
+           state.bound = boundary;
+           state.page = 1;
+-        } else {
+-          state.page++;
+-          if (state.page > 500) return json2({ error: "date_bucket_limit", message: "Ayn\u0131 g\xFCn i\xE7in kaynak sayfa s\u0131n\u0131r\u0131na ula\u015F\u0131ld\u0131." }, 503);
+-        }
+-      }
+-      const ids = raw.map((x12) => type + "-" + x12.id);
+-      const marked = await env3.DB.prepare("SELECT item_id FROM marks WHERE user_id=? AND active=1 AND (kind='hidden' OR(kind='watched' AND ?=1)) AND item_id IN (SELECT value FROM json_each(?))").bind(request.headers.get("oai-authenticated-user-id"), p14.get("perde_hide_watched") === "1" ? 1 : 0, JSON.stringify(ids)).all();
+-      const excluded = new Set(marked.results.map((x12) => x12.item_id));
+-      collected.push(...raw.filter((x12) => !excluded.has(type + "-" + x12.id)));
++          break;
++        }
++        if (!raw.length || page >= data.total_pages) {
++          state.done = true;
++          break;
++        }
++        state.page++;
++      }
++      if (rows2.length) {
++        const ids = rows2.map((row) => type + "-" + row.id);
++        let marked;
++        try {
++          marked = await env3.DB.prepare("SELECT item_id FROM marks WHERE user_id=? AND active=1 AND (kind='hidden' OR(kind='watched' AND ?=1)) AND item_id IN (SELECT value FROM json_each(?))").bind(request.headers.get("oai-authenticated-user-id"), p14.get("perde_hide_watched") === "1" ? 1 : 0, JSON.stringify(ids)).all();
++        } catch(error) {
++          if(p14.get("perde_use_local_marks")!=="1" || !/memory limit and was reset/i.test(String(error?.message))) throw error;
++          marksDeferred=true;
++          marked={results:[]};
++        }
++        const excluded = new Set(marked.results.map((row) => row.item_id));
++        collected.push(...rows2.filter((row) => !excluded.has(type + "-" + row.id)));
++      }
++      if (interrupted) {
++        if (!scanned) return json2({ error: "catalog_unavailable" }, 502);
++        break;
++      }
+     }
+-    let rows = await cachedTitles(collected, type, env3.DB);
++    let rows = marksDeferred ? collected.map(row=>({...row,media_type:type})) : await cachedTitles(collected, type, env3.DB).catch(() => collected.map((row) => ({ ...row, media_type: type })));
+     if (p14.get("with_origin_country") && p14.get("country_mode") === "exclusive") {
+       const details = await metadata(env3, type, collected);
+       rows = details.filter((d15) => !d15.not_found && matchesCountryYear(d15, type, p14.get("with_origin_country"), "", "", "exclusive")).map((d15) => detailedRow(d15, type));
+     }
+-    return json2({ page: Number(p14.get("page")) || 1, total_pages: state.done ? Number(p14.get("page")) || 1 : 500, total_results: state.total, results: rows, perde_cursor: state.done ? null : JSON.stringify(state), perde_has_more: !state.done, perde_scanned: scanned });
++    const checkpoint = !marksDeferred && state.done && state.account && Number.isSafeInteger(state.revision) ? JSON.stringify(state) : null;
++    return json2({ page: Number(p14.get("page")) || 1, total_pages: state.done ? Number(p14.get("page")) || 1 : 500, total_results: state.total, results: rows, perde_cursor: state.done ? null : JSON.stringify(state), perde_terminal_checkpoint: checkpoint, perde_has_more: !state.done, perde_scanned: scanned, ...(marksDeferred?{perde_marks_deferred:true}:{}) });
+   } catch {
+     return json2({ error: "catalog_unavailable" }, 502);
+   }
+@@ -22182,15 +22250,13 @@
+   source = source.replace("function remainingArchiveCount(){", "function remainingArchiveCount(){if(usingFull()&&libraryStats)return libraryCountBreakdown().remaining;");
+   source = source.replace("syncBusy=true;try{const d=await checkedFetch('/api/marks');", "syncBusy=true;try{const revisionResponse=await fetch('/api/marks?perde_revision=1',{cache:'no-store'});if(revisionResponse.ok&&(await revisionResponse.json()).revision===personalRevision)return;const d=await checkedFetch('/api/marks');");
+   source = source.replace("catch(e){syncMessage(e.message);$('#account').textContent='Hesap ba\u011Flant\u0131s\u0131 kurulamad\u0131.'}", "catch(e){syncMessage(e.message);$('#account').textContent='Hesap ba\u011Flant\u0131s\u0131 kurulamad\u0131.';$('#badge').textContent='Y\xFCklenemedi';$('#count').textContent='Ki\u015Fisel kay\u0131tlar okunamad\u0131; bu, kay\u0131tlar\u0131n\u0131n silindi\u011Fi anlam\u0131na gelmez.'}");
+-  source = source.replace("filtersApi.params(type,{...f,...window.PerdeFeatures?.duration()},nextPages[type])", "{...filtersApi.params(type,{...f,...window.PerdeFeatures?.duration()},nextPages[type]),perde_cursor:perdeSourceCursors[type]||'',perde_hide_watched:$('#hide').checked?'1':'0'}");
+-  source = source.replace("return{type,page:d.page,more:d.page<Math.min(d.total_pages,500),total:d.total_results,countPending:Boolean(d.count_pending),capped:Number(d.total_pages)>500,rows:d.results.map(x=>normalize(x,type))}", "perdeSourceCursors[type]=d.perde_cursor||null;return{type,page:d.page,more:d.perde_has_more??d.page<Math.min(d.total_pages,500),total:d.total_results,countPending:Boolean(d.count_pending),capped:d.perde_has_more===undefined&&Number(d.total_pages)>500,rows:d.results.map(x=>normalize(x,type))}");
+   const reset = "if(!append)window.PerdeFeatures?.resetPaging();";
+   if (!source.includes(reset)) throw Error("paging_reset_marker_missing");
+   source = source.replace(reset, "if(!append){window.PerdeFeatures?.resetPaging();perdeEmptyPages=0;perdeExactFiltered=null;perdePendingSourceTotal=null;perdeSourceCursors={movie:null,tv:null};}");
+   source = "let perdeEmptyPages=0,perdeExactFiltered=null,perdePendingSourceTotal=null,perdeSourceCursors={movie:null,tv:null};\n" + source;
+   const tail = "$('#load').textContent=hasMore?'A\u015Fa\u011F\u0131 kayd\u0131rd\u0131k\xE7a yeni yap\u0131mlar otomatik gelir.':'Bu se\xE7imdeki sonu\xE7lar\u0131n sonuna geldin.';scrollPager?.poke()";
+   if (!source.includes(tail)) throw Error("paging_tail_marker_missing");
+-  source = source.replace(tail, tail + `;if(!catalogError&&hasMore&&tab==='all'&&!items.some(x=>!hiddenItems[x.id]&&(!$('#hide').checked||!watched[x.id]))){$('#count').textContent='Sonraki sayfalar kontrol ediliyor; kalan say\u0131 hen\xFCz do\u011Frulanmad\u0131.';$('#grid').innerHTML='<div class="empty">\u0130zlediklerin ve gizlediklerin atlan\u0131yor\u2026</div>';perdeEmptyPages++;const generation=request;setTimeout(()=>{if(request===generation&&!catalogBusy)refresh(true)},perdeEmptyPages%10===0?300:0);}`);
++  source = source.replace(tail, tail + `;if(!catalogError&&hasMore&&tab==='all'&&!items.some(x=>!hiddenItems[x.id]&&(!$('#hide').checked||!watched[x.id]))){$('#count').textContent='Sonraki sayfalar kontrol ediliyor; kalan say\u0131 hen\xFCz do\u011Frulanmad\u0131.';$('#grid').innerHTML='<div class="empty">\u0130zlediklerin ve gizlediklerin atlan\u0131yor\u2026</div>';perdeEmptyPages++;const generation=request;setTimeout(()=>{if(request===generation&&!catalogBusy&&!document.hidden)refresh(true)},perdeEmptyPages%10===0?300:0);}`);
+   for (const attr of ["data-watch", "data-conceal", "data-wish"]) source = source.replace(attr + '="${esc(x.id)}">', attr + "=\"${esc(x.id)}\" ${x.needsDetail?'disabled':''}>");
+   source = source.replace("<small>${x.imdbRating!=null?", '<small data-perde-imdb="${esc(x.id)}">${x.imdbRating!=null?');
+   source += `
+@@ -22217,16 +22283,16 @@
+  if(catalogBusy&&!items.length){$('#grid').innerHTML='<div class="empty">Se\xE7imlerine g\xF6re yap\u0131mlar y\xFCkleniyor\u2026</div>';$('#count').textContent='Sonu\xE7lar y\xFCkleniyor\u2026';return;}
+  if(!$('#search').value.trim()&&$('#sort').value!=='recommended'){
+   if(usingFull()){$('#count').textContent=libraryStats?'Bu filtrede toplam: '+number(libraryCountBreakdown().total)+' \xB7 '+remainingLabel+number(libraryCountBreakdown().remaining):'Kalan say\u0131 do\u011Frulan\u0131yor\u2026';}
+-  else {const remaining=perdeExactRemaining()??remainingDiscoveryCount();$('#count').textContent='Bu filtrede toplam: '+(requiresSource&&!perdeExactFiltered&&perdePendingSourceTotal===null?'do\u011Frulan\u0131yor':number(perdeExactFiltered?.total??perdePendingSourceTotal??catalogTotals))+' \xB7 '+(remaining===null?(discoveryCountsError?'Kalan say\u0131 do\u011Frulanamad\u0131; yeniden dene':'Kalan say\u0131 do\u011Frulan\u0131yor\u2026'+countProgress):remainingLabel+number(remaining))+' \xB7 Y\xFCklenen: '+number(items.length);}
++  else {const remaining=perdeExactRemaining()??remainingDiscoveryCount();$('#count').textContent='Bu filtrede toplam: '+(requiresSource&&!perdeExactFiltered&&perdePendingSourceTotal===null?'do\u011Frulan\u0131yor':number(perdeExactFiltered?.total??perdePendingSourceTotal??catalogTotals))+' \xB7 '+(remaining===null?(discoveryCountsError?'Kalan say\u0131 do\u011Frulanamad\u0131; yeniden dene':(countProgress?'Tam say\u0131 hesaplan\u0131yor\u2026'+countProgress:'Tam say\u0131 iste\u011Fe ba\u011Fl\u0131')):remainingLabel+number(remaining))+' \xB7 Y\xFCklenen: '+number(items.length);}
+  }
+ };
+ if(!syncReady){$('#badge').textContent='Yükleniyor';$('#count').textContent='Arşivin ve kişisel kayıtların yükleniyor…';$('#grid').innerHTML='<div class="empty">Arşivin ve kişisel kayıtların yükleniyor…</div>';}
+ const perdeSharedRender=render;render=function(preserveScroll=false){perdeSharedRender(preserveScroll);if(!syncReady||$('#search').value.trim()||!perdeNeedsMembership())return;$('#libraryBreakdown').textContent='';const snapshot=window.PerdeMembership?.get(perdeMembershipParams(currentFilters()));if(snapshot?.pending){$('#libraryTotal').textContent='Filtre sonrası kalan hesaplanıyor…';$('#count').textContent='Bu filtrede kalan sayı doğrulanıyor · '+snapshot.checked.toLocaleString('tr-TR')+' kaynak kaydı kontrol edildi';return;}if(snapshot?.error){$('#libraryTotal').textContent='Filtre sonrası kalan hesaplanamadı.';$('#count').textContent=snapshot.reason==='source_count_limit'?'Tarihsiz geniş seçimde kaynak sınırına ulaşıldı. Yıl sıralamasıyla tam sayım yapılabilir.':'Sayı kontrolü tamamlanamadı. Yeniden dene; bu hata 0 sonuç anlamına gelmez.';$('#retryCatalog').hidden=false;return;}if(!snapshot?.complete)return;const {hidden,seen,both,remaining}=window.PerdeMembership.partition(snapshot.ids,watched,hiddenItems,$('#hide').checked),summary='Bu filtrede toplam: '+snapshot.ids.size.toLocaleString('tr-TR')+' · Gizlenen: '+hidden.toLocaleString('tr-TR')+' · İzlenen: '+seen.toLocaleString('tr-TR')+(both?' · İkisinde: '+both.toLocaleString('tr-TR'):'')+' · Keşfette kalan: '+remaining.toLocaleString('tr-TR');$('#libraryTotal').textContent=summary;if(tab==='all')$('#count').textContent=summary+' · Ekranda: '+Math.min(visibleTotal,visibleLimit).toLocaleString('tr-TR');};
+ finishDiscoveryCounts=async function(f,signal,generation){
+  const duration=window.PerdeFeatures?.duration()||{},params=perdeMembershipParams(f);
+- if(perdeNeedsMembership()){const entry=await window.PerdeMembership.ensure(params);if(generation!==detailGeneration)return;if(!entry.complete)throw Error('count_verification_failed');discoveryEligibleMarks=new Set(entry.ids);perdeExactFiltered={total:entry.ids.size,eligible:new Set(entry.ids),completeSource:true};render(true);return;}
+- let counted=new Set(),sourceIds=new Set();let checked=0,sourceTotal=0,sourceRemaining=0;const scan=Boolean(platforms.active()||f.country&&f.countryMode==='exclusive'||duration.min||duration.max);if(scan)params.set('source_count','1');const signature=new URLSearchParams(params);signature.delete('hide_watched');signature.sort();const key=(syncUser?.id||'')+'|'+personalRevision+'|'+(window.PerdePlatforms?.correctionRevision?.()||0)+'|'+signature;perdeActiveCountKey=key;const memo=perdeCountCache.get(key)||perdeReadCountMemo(key);if(memo&&Date.now()-memo.at<1800000){discoveryEligibleMarks=new Set(memo.eligible);if(scan)perdeExactFiltered={total:memo.total,eligible:new Set(memo.eligible),completeSource:Boolean(memo.completeSource)};render(true);return;}
+- while(generation===detailGeneration){const response=await readCountBatch(params,signal);if(!response.ok)throw Error('counts');const data=await response.json();if(generation!==detailGeneration)return;if(!Array.isArray(data.eligible_mark_ids))throw Error('counts');for(const id of (data.source_ids||data.eligible_mark_ids))counted.add(id);if(Array.isArray(data.source_ids)){for(const id of data.source_ids)sourceIds.add(id);sourceTotal=sourceIds.size}else sourceTotal+=Number(data.source_total_delta)||0;sourceRemaining+=Number(data.source_remaining_delta)||0;checked+=Number(data.count_checked)||0;countProgress=' \xB7 '+checked.toLocaleString('tr-TR')+(scan?' kaynak kayd\u0131 kontrol edildi':' ki\u015Fisel kay\u0131t kontrol edildi');if(data.next_count_cursor==null){for(const id of perdeCurrentEligibleIds())counted.add(id);if(scan)perdeExactFiltered={total:sourceTotal,eligible:counted,completeSource:sourceIds.size>0};if(scan)window.PerdeMembership?.publish(params,sourceIds);discoveryEligibleMarks=counted;perdeCountCache.set(key,{at:Date.now(),eligible:new Set(counted),total:sourceTotal,completeSource:sourceIds.size>0});while(perdeCountCache.size>8)perdeCountCache.delete(perdeCountCache.keys().next().value);perdeSaveCountMemo(key,perdeCountCache.get(key));render(true);return;}params.set('count_cursor',data.next_count_cursor);render(true);}
++ const saved=window.PerdeMembership?.get(params);if(saved?.complete){discoveryEligibleMarks=saved.ids;perdeExactFiltered={total:saved.ids.size,eligible:saved.ids,completeSource:true};render(true);return;}
++ let counted=new Set(),sourceIds=new Set();let checked=0,sourceTotal=0,sourceRemaining=0;const scan=perdeNeedsMembership()||params.get('dated')==='1';if(scan){params.set('source_count','1');params.set('membership_only','1');}const signature=new URLSearchParams(params);signature.delete('hide_watched');signature.sort();const key=(syncUser?.id||'')+'|'+personalRevision+'|'+(window.PerdePlatforms?.correctionRevision?.()||0)+'|'+signature;perdeActiveCountKey=key;const memo=perdeCountCache.get(key)||perdeReadCountMemo(key);if(memo&&Date.now()-memo.at<1800000){discoveryEligibleMarks=new Set(memo.eligible);if(scan)perdeExactFiltered={total:memo.total,eligible:new Set(memo.eligible),completeSource:Boolean(memo.completeSource)};render(true);return;}
++ while(generation===detailGeneration){const response=await readCountBatch(params,signal);if(!response.ok)throw Error('counts');const data=await response.json();if(generation!==detailGeneration)return;if(!Array.isArray(data.eligible_mark_ids))throw Error('counts');if(scan&&!Array.isArray(data.source_ids))throw Error('source_membership_missing');for(const id of data.eligible_mark_ids)counted.add(id);if(Array.isArray(data.source_ids)){for(const id of data.source_ids)sourceIds.add(id);sourceTotal=sourceIds.size}else sourceTotal+=Number(data.source_total_delta)||0;sourceRemaining+=Number(data.source_remaining_delta)||0;checked+=Number(data.count_checked)||0;countProgress=' \xB7 '+checked.toLocaleString('tr-TR')+(scan?' kaynak kayd\u0131 kontrol edildi':' ki\u015Fisel kay\u0131t kontrol edildi');if(data.next_count_cursor==null){if(scan){counted=sourceIds;perdeExactFiltered={total:sourceTotal,eligible:counted,completeSource:true};window.PerdeMembership?.publish(perdeMembershipParams(f),sourceIds);}else for(const id of perdeCurrentEligibleIds())counted.add(id);discoveryEligibleMarks=counted;perdeCountCache.set(key,{at:Date.now(),eligible:new Set(counted),total:sourceTotal,completeSource:scan});while(perdeCountCache.size>8)perdeCountCache.delete(perdeCountCache.keys().next().value);perdeSaveCountMemo(key,perdeCountCache.get(key));render(true);return;}params.set('count_cursor',data.next_count_cursor);$('#count').textContent='Tam sayı hesaplanıyor…'+countProgress;}
+ };
+ `;
+   source = source.replace("function queueMarkSave(){", "function queueMarkSave(){perdeUpdateCountsAfterMarks();");
+@@ -22433,3 +22499,5 @@
+   attachIMDb,
+   entry_default as default
+ };
++
++export {chronological};
+diff --git a/perde-daily/vendor/sqlite-runtime.cjs b/perde-daily/vendor/sqlite-runtime.cjs
+--- a/perde-daily/vendor/sqlite-runtime.cjs
++++ b/perde-daily/vendor/sqlite-runtime.cjs
+@@ -71,8 +71,8 @@
+         // meaning that all of it runs inside of this promise. If anything throws an exception, our promise will abort
+ var k;k||=typeof Module != 'undefined' ? Module : {};var aa=!!globalThis.window,ca=!!globalThis.WorkerGlobalScope,da=globalThis.process?.versions?.node&&globalThis.process?.type!="renderer";
+ k.onRuntimeInitialized=function(){function a(f,h){tb(f,h instanceof Error?h.message:String(h),-1)}function b(f,h){switch(typeof h){case "boolean":kc(f,h?1:0);break;case "number":lc(f,h);break;case "string":mc(f,h,m(h),-1);break;case "object":if(h===null)ub(f);else if(h.length!=null){var p=ea(h.length);u.set(h,p);nc(f,p,h.length,-1);y(p)}else tb(f,"Wrong API use : tried to return a value of an unknown type ("+h+").",-1);break;default:ub(f)}}function d(f,h){for(var p=[],q=0;q<f;q+=1){var t=A(h+4*q,
+-"i32"),w=oc(t);if(w===1||w===2)t=pc(t);else if(w===3)w=vb(t),t=qc(t),t=B(t,w,!0);else if(w===4){w=t;t=vb(w);w=rc(w);for(var x=new Uint8Array(t),G=0;G<t;G+=1)x[G]=u[w+G];t=x}else t=null;p.push(t)}return p}function c(f,h){this.Ua=f;this.db=h;this.Sa=1;this.qb=[]}function e(f,h){this.db=h;this.jb=fa(f);if(this.jb===null)throw Error("Unable to allocate memory for the SQL string");this.ob=this.jb;this.ab=this.wb=null}function g(f){this.filename="dbfile_"+(4294967295*Math.random()>>>0);f!=null&&ja(this.filename,
+-f);this.handleError(z(this.filename,v));this.db=A(v,"i32");sc(this.db);this.pb={};this.Xa=new Map}function n(f,h){return f.replace(/[A-Z]/g,function(p){return p.toLowerCase()})+":"+h}function r(f){f.forEach(ka)}var v=la(4),l=k.cwrap,z=l("sqlite3_open","number",["string","number"]),F=l("sqlite3_close_v2","number",["number"]),ba=l("sqlite3_backup_init","number",["number","string","number","string"]),za=l("sqlite3_backup_step","number",["number","number"]),ma=l("sqlite3_backup_finish","number",["number"]),
++"i32"),w=oc(t);if(w===1||w===2)t=pc(t);else if(w===3)w=vb(t),t=qc(t),t=B(t,w,!0);else if(w===4){w=t;t=vb(w);w=rc(w);for(var x=new Uint8Array(t),G=0;G<t;G+=1)x[G]=u[w+G];t=x}else t=null;p.push(t)}return p}function c(f,h){this.Ua=f;this.db=h;this.Sa=1;this.qb=[]}function e(f,h){this.db=h;this.jb=fa(f);if(this.jb===null)throw Error("Unable to allocate memory for the SQL string");this.ob=this.jb;this.ab=this.wb=null}function g(f,takeOwnership){this.filename="dbfile_"+(4294967295*Math.random()>>>0);f!=null&&ja(this.filename,
++f,takeOwnership);this.handleError(z(this.filename,v));this.db=A(v,"i32");sc(this.db);this.pb={};this.Xa=new Map}function n(f,h){return f.replace(/[A-Z]/g,function(p){return p.toLowerCase()})+":"+h}function r(f){f.forEach(ka)}var v=la(4),l=k.cwrap,z=l("sqlite3_open","number",["string","number"]),F=l("sqlite3_close_v2","number",["number"]),ba=l("sqlite3_backup_init","number",["number","string","number","string"]),za=l("sqlite3_backup_step","number",["number","number"]),ma=l("sqlite3_backup_finish","number",["number"]),
+ Aa=l("sqlite3_exec","number",["number","number","number","number","number"]),ha=l("sqlite3_changes","number",["number"]),Ba=l("sqlite3_sql","string",["number"]),N=l("sqlite3_normalized_sql","string",["number"]),Ua=l("sqlite3_prepare_v2","number",["number","number","number","number","number"]),tc=l("sqlite3_bind_text","number",["number","number","number","number","number"]),xb=l("sqlite3_bind_blob","number",["number","number","number","number","number"]),uc=l("sqlite3_bind_double","number",["number",
+ "number","number"]),vc=l("sqlite3_bind_int","number",["number","number","number"]),wc=l("sqlite3_bind_parameter_index","number",["number","string"]),xc=l("sqlite3_step","number",["number"]),ia=l("sqlite3_errmsg","string",["number"]),yc=l("sqlite3_column_count","number",["number"]),zc=l("sqlite3_data_count","number",["number"]),Ac=l("sqlite3_column_double","number",["number","number"]),Bc=l("sqlite3_column_text","number",["number","number"]),Cc=l("sqlite3_column_blob","number",["number","number"]),
+ yb=l("sqlite3_column_bytes","number",["number","number"]),Dc=l("sqlite3_column_type","number",["number","number"]),Ec=l("sqlite3_column_name","string",["number","number"]),Fc=l("sqlite3_reset","number",["number"]),Gc=l("sqlite3_clear_bindings","number",["number"]),Hc=l("sqlite3_finalize","number",["number"]),zb=l("sqlite3_create_function_v2","number","number string number number number number number number number".split(" ")),oc=l("sqlite3_value_type","number",["number"]),vb=l("sqlite3_value_bytes",
+@@ -93,7 +93,7 @@
+ return this};g.prototype.Rb=function(f,h){function p(D){x.has(D)||x.set(D,q());return x.get(D)}var q=h.init||function(){return null},t=h.finalize||function(D){return D},w=h.step;if(!w)throw"An aggregate function must have a step function in "+f;var x=new Map;h=n(f,w.length-1);this.Xa.has(h)&&(r(this.Xa.get(h)),this.Xa.delete(h));var G=ra(function(D,K,U){var T=Ab(D,1),Wa=p(T);K=d(K,U);Wa=[Wa].concat(K);try{x.set(T,w.apply(null,Wa))}catch(Ic){x.delete(T),a(D,Ic)}},"viii"),S=ra(function(D){var K=Ab(D,
+ 1);try{var U=t(p(K))}catch(T){x.delete(K);a(D,T);return}b(D,U);x.delete(K)},"vi");this.Xa.set(h,[G,S]);this.handleError(zb(this.db,f,w.length-1,1,0,0,G,S,0));return this};g.prototype.hc=function(f){this.eb&&(Bb(this.db,0,0),ka(this.eb),this.eb=void 0);if(!f)return this;this.eb=ra(function(h,p,q,t,w){switch(p){case 18:h="insert";break;case 23:h="update";break;case 9:h="delete";break;default:throw"unknown operationCode in updateHook callback: "+p;}q=B(q);t=B(t);if(w>Number.MAX_SAFE_INTEGER)throw"rowId too big to fit inside a Number";
+ f(h,q,t,Number(w))},"viiiij");Bb(this.db,this.eb,0);return this};c.prototype.bind=c.prototype.bind;c.prototype.step=c.prototype.step;c.prototype.get=c.prototype.get;c.prototype.getColumnNames=c.prototype.tb;c.prototype.getAsObject=c.prototype.Fb;c.prototype.getSQL=c.prototype.$b;c.prototype.getNormalizedSQL=c.prototype.Xb;c.prototype.run=c.prototype.run;c.prototype.reset=c.prototype.reset;c.prototype.freemem=c.prototype.freemem;c.prototype.free=c.prototype.cb;e.prototype.next=e.prototype.next;e.prototype.getRemainingSQL=
+-e.prototype.Yb;g.prototype.run=g.prototype.run;g.prototype.exec=g.prototype.exec;g.prototype.each=g.prototype.Tb;g.prototype.prepare=g.prototype.xb;g.prototype.iterateStatements=g.prototype.ac;g.prototype["export"]=g.prototype.Vb;g.prototype.close=g.prototype.close;g.prototype.handleError=g.prototype.handleError;g.prototype.getRowsModified=g.prototype.Zb;g.prototype.create_function=g.prototype.Sb;g.prototype.create_aggregate=g.prototype.Rb;g.prototype.updateHook=g.prototype.hc;k.Database=g};
++e.prototype.Yb;g.prototype.run=g.prototype.run;g.prototype.exec=g.prototype.exec;g.prototype.each=g.prototype.Tb;g.prototype.prepare=g.prototype.xb;g.prototype.iterateStatements=g.prototype.ac;g.prototype["export"]=g.prototype.Vb;g.prototype.archiveBytes=function(){if(!this.db)throw Error("Database closed");var file=C(this.filename).node;return file.Ta.subarray(0,file.Va)};g.prototype.close=g.prototype.close;g.prototype.handleError=g.prototype.handleError;g.prototype.getRowsModified=g.prototype.Zb;g.prototype.create_function=g.prototype.Sb;g.prototype.create_aggregate=g.prototype.Rb;g.prototype.updateHook=g.prototype.hc;k.Database=g};
+ var sa="./this.program",ta=(a,b)=>{throw b;},ua=globalThis.document?.currentScript?.src;typeof __filename!="undefined"?ua=__filename:ca&&(ua=(self.location?.href||'https://sqlite.invalid/'));var va="",wa,xa;
+ if(da){var fs=require("node:fs");va=(typeof __dirname!=="undefined"?__dirname:"/")+"/";xa=a=>{a=ya(a)?new URL(a):a;return fs.readFileSync(a)};wa=async a=>{a=ya(a)?new URL(a):a;return fs.readFileSync(a,void 0)};process.argv.length>1&&(sa=process.argv[1].replace(/\\/g,"/"));process.argv.slice(2);typeof module!="undefined"&&(module.exports=k);ta=(a,b)=>{process.exitCode=a;throw b;}}else if(aa||ca){try{va=(new URL(".",ua)).href}catch{}ca&&(xa=a=>{var b=new XMLHttpRequest;b.open("GET",a,!1);b.responseType="arraybuffer";b.send(null);return new Uint8Array(b.response)});
+ wa=async a=>{if(ya(a))return new Promise((d,c)=>{var e=new XMLHttpRequest;e.open("GET",a,!0);e.responseType="arraybuffer";e.onload=()=>{e.status==200||e.status==0&&e.response?d(e.response):c(e.status)};e.onerror=c;e.send(null)});var b=await fetch(a,{credentials:"same-origin"});if(b.ok)return b.arrayBuffer();throw Error(b.status+" : "+b.url);}}var Ca=console.log.bind(console),E=console.error.bind(console),Da,Ea=!1,Fa,ya=a=>a.startsWith("file://");
+@@ -128,9 +128,9 @@
+ function fc(a,b,d=438){if(a==="")throw new O(44);if(typeof b=="string"){var c={r:0,"r+":2,w:577,"w+":578,a:1089,"a+":1090}[b];if(typeof c=="undefined")throw Error(`Unknown file open mode: ${b}`);b=c}d=b&64?d&4095|32768:0;if(typeof a=="object")c=a;else{var e=a.endsWith("/");a=C(a,{fb:!(b&131072),cc:!0});c=a.node;a=a.path}var g=!1;if(b&64)if(c){if(b&128)throw new O(20);}else{if(e)throw new O(31);c=Wb(a,d|511,0);g=!0}if(!c)throw new O(44);(c.mode&61440)===8192&&(b&=-513);if(b&65536&&!Q(c.mode))throw new O(54);
+ if(!g&&(c?(c.mode&61440)===40960?e=32:(e=["r","w","rw"][b&3],b&512&&(e+="w"),e=Q(c.mode)&&(e!=="r"||b&576)?31:Ob(c,e)):e=44,e))throw new O(e);b&512&&!g&&(e=c,e=typeof e=="string"?C(e,{fb:!0}).node:e,dc(null,e,0));b&=-131713;e=Sb({node:c,path:Lb(c),flags:b,seekable:!0,position:0,Pa:c.Pa,fc:[],error:!1});e.Pa.open&&e.Pa.open(e);g&&cc(c,d&511);!k.logReadFiles||b&1||a in Ib||(Ib[a]=1,E(`read file: ${a}`));return e}
+ function hc(a){if(a.fd===null)throw new O(8);a.ub&&(a.ub=null);a.node?.dc();try{a.Pa.close&&a.Pa.close(a)}catch(b){throw b;}finally{Eb[a.fd]=null}a.fd=null}function ic(a,b,d){if(a.fd===null)throw new O(8);if(!a.seekable||!a.Pa.Ya)throw new O(70);if(d!=0&&d!=1&&d!=2)throw new O(28);a.position=a.Pa.Ya(a,b,d);a.fc=[]}
+-function jc(a,b,d,c,e){if(c<0||e<0)throw new O(28);if(a.fd===null)throw new O(8);if((a.flags&2097155)===0)throw new O(8);if(Q(a.node.mode))throw new O(31);if(!a.Pa.write)throw new O(28);a.seekable&&a.flags&1024&&ic(a,0,2);var g=typeof e!="undefined";if(!g)e=a.position;else if(!a.seekable)throw new O(70);b=a.Pa.write(a,b,d,c,e,void 0);g||(a.position+=b);return b}
++function jc(a,b,d,c,e,takeOwnership){if(c<0||e<0)throw new O(28);if(a.fd===null)throw new O(8);if((a.flags&2097155)===0)throw new O(8);if(Q(a.node.mode))throw new O(31);if(!a.Pa.write)throw new O(28);a.seekable&&a.flags&1024&&ic(a,0,2);var g=typeof e!="undefined";if(!g)e=a.position;else if(!a.seekable)throw new O(70);b=a.Pa.write(a,b,d,c,e,takeOwnership);g||(a.position+=b);return b}
+ function Jc(){var a,b,d;Gb=!0;a??=k.stdin;b??=k.stdout;d??=k.stderr;a?X("stdin",a):Zb("/dev/tty","/dev/stdin");b?X("stdout",null,b):Zb("/dev/tty","/dev/stdout");d?X("stderr",null,d):Zb("/dev/tty1","/dev/stderr");fc("/dev/stdin",0);fc("/dev/stdout",1);fc("/dev/stderr",1)}
+-function ja(a,b){var d="/",c=a;d&&(d=typeof d=="string"?d:Lb(d),c=a?ab(d+"/"+a):d);a=wb(!0,!0);c=Xb(c,a);b&&(typeof b=="string"&&(b=ib(b)),b.subarray||(b=new Uint8Array(b)),cc(c,a|146),d=fc(c,577),jc(d,b,0,b.length,0),hc(d),cc(c,a))}
++function ja(a,b,takeOwnership){var d="/",c=a;d&&(d=typeof d=="string"?d:Lb(d),c=a?ab(d+"/"+a):d);a=wb(!0,!0);c=Xb(c,a);b&&(typeof b=="string"&&(b=ib(b)),b.subarray||(b=new Uint8Array(b)),cc(c,a|146),d=fc(c,577),jc(d,b,0,b.length,0,takeOwnership),hc(d),cc(c,a))}
+ function X(a,b,d){a=ab("/dev/"+a);var c=wb(!!b,!!d);X.Jb??(X.Jb=64);var e=X.Jb++<<8|0;lb(e,{open(g){g.seekable=!1},close(){d?.buffer?.length&&d(10)},read(g,n,r,v){for(var l=0,z=0;z<v;z++){try{var F=b()}catch(ba){throw new O(29);}if(F===void 0&&!l)throw new O(6);if(F===null||F===void 0)break;l++;n[r+z]=F}l&&(g.node.atime=Date.now());return l},write(g,n,r,v){for(var l=0;l<v;l++)try{d(n[r+l])}catch(z){throw new O(29);}v&&(g.node.mtime=g.node.ctime=Date.now());return l}});Yb(a,c,e)}var Y={},I,J,L;
+ function Kc(a,b,d=!1){if(b.charAt(0)==="/")return b;a=a===-100?"/":V(a).path;if(b.length==0){if(!d)throw new O(44);return a}return a+"/"+b}
+ function Lc(a,b){J[a>>2]=b.dev;J[a+4>>2]=b.mode;J[a+8>>2]=b.nlink;J[a+12>>2]=b.uid;J[a+16>>2]=b.gid;J[a+20>>2]=b.rdev;L[a+24>>3]=BigInt(b.size);I[a+32>>2]=4096;I[a+36>>2]=b.blocks;var d=b.atimeMs??b.atime.getTime(),c=b.mtimeMs??b.mtime.getTime(),e=b.ctimeMs??b.ctime.getTime();L[a+40>>3]=BigInt(Math.floor(d/1E3));J[a+48>>2]=Math.floor(d%1E3*1E6);L[a+56>>3]=BigInt(Math.floor(c/1E3));J[a+64>>2]=Math.floor(c%1E3*1E6);L[a+72>>3]=BigInt(Math.floor(e/1E3));J[a+80>>2]=Math.floor(e%1E3*1E6);L[a+88>>3]=BigInt(b.ino);
