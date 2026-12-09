@@ -3,14 +3,43 @@ on:
   workflow_dispatch:
   schedule:
     - cron: '17 9 * * *'
+    - cron: '37 13 * * *'
+    - cron: '47 17 * * *'
 permissions:
   contents: write
 concurrency:
   group: perde-daily-public-data
   cancel-in-progress: false
 jobs:
+  freshness:
+    runs-on: ubuntu-24.04
+    outputs:
+      needed: ${{ steps.check.outputs.needed }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - id: check
+        name: Skip redundant successful daily refreshes
+        run: |
+          python3 - <<'PY'
+          import json, pathlib, datetime, os, urllib.request
+          today=datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+          needed=True
+          try:
+              recorded=json.loads(pathlib.Path('status/latest-public-snapshot.json').read_text())
+              base='https://perde-bagimsiz.sulepiskin.workers.dev/'
+              def read(path):
+                  with urllib.request.urlopen(base+path,timeout=30) as r: return json.load(r)
+              catalog=read('catalogue/manifest.json')
+              platforms=read('platform-snapshots/manifest.json')
+              needed=not(recorded.get('execution_origin')=='github_actions' and recorded.get('catalogue_date')==today and recorded.get('platforms',{}).get('snapshot')==today and recorded.get('imdb_count',0)>0 and catalog.get('snapshot')==today and catalog.get('total',0)>0 and platforms.get('snapshot')==today and platforms.get('count',0)>10000)
+          except Exception:
+              needed=True
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write('needed='+str(needed).lower()+'\n')
+          print('Daily refresh needed:',needed)
+          PY
   refresh:
-    if: github.event.repository.private == false
+    needs: freshness
+    if: github.event.repository.private == false && needs.freshness.outputs.needed == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     steps:
