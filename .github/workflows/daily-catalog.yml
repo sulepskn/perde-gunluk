@@ -1,6 +1,11 @@
 name: Perde daily catalogue IMDb and Turkey platforms
 on:
   workflow_dispatch:
+    inputs:
+      redeploy:
+        description: Rebuild and deploy even if today's catalogue is already live
+        type: boolean
+        default: false
   schedule:
     - cron: '17 9 * * *'
     - cron: '37 13 * * *'
@@ -19,6 +24,8 @@ jobs:
       - uses: actions/checkout@v7.0.1
       - id: check
         name: Skip redundant successful daily refreshes
+        env:
+          FORCE_REDEPLOY: ${{ inputs.redeploy }}
         run: |
           python3 - <<'PY'
           import json, pathlib, datetime, os
@@ -29,6 +36,7 @@ jobs:
               needed=not(recorded.get('execution_origin')=='github_actions' and recorded.get('catalogue_date')==today and recorded.get('platforms',{}).get('snapshot')==today and recorded.get('imdb_count',0)>0 and recorded.get('catalogue_total',0)>0 and recorded.get('platforms',{}).get('count',0)>10000)
           except Exception:
               needed=True
+          needed=needed or os.getenv('FORCE_REDEPLOY')=='true'
           with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write('needed='+str(needed).lower()+'\n')
           print('Daily refresh needed:',needed)
           PY
