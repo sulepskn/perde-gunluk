@@ -1317,7 +1317,7 @@ diff --git a/perde-daily/src/durable-journal.mjs b/perde-daily/src/durable-journ
 diff --git a/perde-daily/src/memory-sql.mjs b/perde-daily/src/memory-sql.mjs
 --- a/perde-daily/src/memory-sql.mjs
 +++ b/perde-daily/src/memory-sql.mjs
-@@ -2,25 +2,53 @@
+@@ -2,25 +2,72 @@
  const privateWrite=sql=>/^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql)&&/\b(marks|personal_ratings|user_preferences|platform_corrections|account_bootstrap)\b/i.test(sql);
  export function memoryDatabase(namespace,initSQL,wasm,onReplay=()=>{}){
   const stream=bytes=>new ReadableStream({start(controller){controller.enqueue(bytes);controller.close()}});
@@ -1327,29 +1327,48 @@ diff --git a/perde-daily/src/memory-sql.mjs b/perde-daily/src/memory-sql.mjs
   async function openSnapshot(){
 -  const entry=namespace.getWithMetadata?await namespace.getWithMetadata('archive.sqlite.b64gz',{type:'text',cacheTtl:30}):{value:await namespace.get('archive.sqlite.b64gz')},encoded=entry.value;if(!encoded)throw Error('Özel arşiv dosyası bulunamadı.');lastSave=entry.metadata?.checkpointAt||0;stats.loadedRevision=entry.metadata?.revision||'initial';
 -  const bytes=await new Response(stream(Buffer.from(encoded,'base64')).pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
-+  const entry=namespace.getWithMetadata?await namespace.getWithMetadata('archive.sqlite.b64gz',{type:'text',cacheTtl:30}):{value:await namespace.get('archive.sqlite.b64gz')},encoded=entry.value;if(!encoded)throw Error('Özel arşiv dosyası bulunamadı.');lastSave=entry.metadata?.checkpointAt||0;stats.loadedRevision=entry.metadata?.revision||'initial';journalCoverage=entry.metadata?.journalCoverage;
-+  const compressed=Buffer.from(encoded,'base64');
-+  if(compressed.length<18)throw Error('archive_snapshot_invalid');
-+  // Checkpoints are written as a single gzip member. Its footer records the
-+  // original byte count so decompression can write straight into the file image.
-+  const size=compressed.readUInt32LE(compressed.length-4);
-+  // Keep SQLite file growth in the same buffer where the runtime supports it.
-+  // Copying a full archive while it grows can exceed the Worker memory limit.
-+  const buffer=typeof ArrayBuffer.prototype.resize==='function'&&size<128*1024*1024
-+   ?new ArrayBuffer(size,{maxByteLength:128*1024*1024})
-+   :new ArrayBuffer(size);
-+  const bytes=new Uint8Array(buffer);
-+  const reader=stream(compressed).pipeThrough(new DecompressionStream('gzip')).getReader();
++  const resizable=typeof ArrayBuffer.prototype.resize==='function';
++  const entry=namespace.getWithMetadata?await namespace.getWithMetadata('archive.sqlite.b64gz',{type:resizable?'stream':'text',cacheTtl:30}):{value:await namespace.get('archive.sqlite.b64gz')};
++  if(!entry.value)throw Error('Özel arşiv dosyası bulunamadı.');
++  lastSave=entry.metadata?.checkpointAt||0;stats.loadedRevision=entry.metadata?.revision||'initial';journalCoverage=entry.metadata?.journalCoverage;
++  const limit=128*1024*1024;
++  let buffer,compressedStream,expected;
++  if(typeof entry.value==='string'){
++   const compressed=Buffer.from(entry.value,'base64');
++   if(compressed.length<18)throw Error('archive_snapshot_invalid');
++   expected=compressed.readUInt32LE(compressed.length-4);
++   buffer=resizable&&expected<limit?new ArrayBuffer(expected,{maxByteLength:limit}):new ArrayBuffer(expected);
++   compressedStream=stream(compressed);
++  }else{
++   const decoder=new TextDecoder();
++   let tail='';
++   buffer=new ArrayBuffer(0,{maxByteLength:limit});
++   compressedStream=entry.value.pipeThrough(new TransformStream({
++    transform(chunk,controller){
++     const text=tail+decoder.decode(chunk),end=text.length-text.length%4;
++     tail=text.slice(end);
++     if(end)controller.enqueue(Buffer.from(text.slice(0,end),'base64'));
++    },
++    flush(){if(tail)throw Error('archive_snapshot_invalid');}
++   }));
++  }
++  const reader=compressedStream.pipeThrough(new DecompressionStream('gzip')).getReader();
 +  let offset=0;
 +  try{
 +   for(;;){
 +    const {done,value}=await reader.read();
 +    if(done)break;
-+    if(offset+value.length>bytes.length)throw Error('archive_snapshot_invalid');
-+    bytes.set(value,offset);offset+=value.length;
++    const end=offset+value.length;
++    if(end>buffer.byteLength){
++     if(expected!==undefined||end>limit)throw Error('archive_snapshot_invalid');
++     buffer.resize(Math.min(limit,Math.ceil(end/1048576)*1048576));
++    }
++    new Uint8Array(buffer,offset,value.length).set(value);offset=end;
 +   }
-+   if(offset!==bytes.length||offset<100)throw Error('archive_snapshot_invalid');
++   if(offset<100||expected!==undefined&&offset!==expected)throw Error('archive_snapshot_invalid');
 +  }finally{await reader.cancel();reader.releaseLock();}
++  if(buffer.byteLength!==offset)buffer.resize(offset);
++  const bytes=new Uint8Array(buffer);
    const SQL=await initSQL({instantiateWasm(imports,receive){const instance=new WebAssembly.Instance(wasm,imports);receive(instance);return instance.exports}});
 -  return new SQL.Database(new Uint8Array(bytes));
 +  // Transfer the decompressed image to MEMFS instead of copying the full archive.
@@ -1379,7 +1398,7 @@ diff --git a/perde-daily/src/memory-sql.mjs b/perde-daily/src/memory-sql.mjs
      const op=JSON.parse(text);
      if(!Array.isArray(op.statements)||op.statements.some(s=>!privateWrite(s.sql)))throw Error('Invalid private operation journal');
      db.run('BEGIN');
-@@ -31,25 +59,28 @@
+@@ -31,25 +78,28 @@
       stats.journalReplayed++;
      }catch(e){db.run('ROLLBACK');throw e}
     }
@@ -2352,7 +2371,7 @@ new file mode 100644
 diff --git a/perde-daily/tests/durable-journal.test.mjs b/perde-daily/tests/durable-journal.test.mjs
 --- a/perde-daily/tests/durable-journal.test.mjs
 +++ b/perde-daily/tests/durable-journal.test.mjs
-@@ -63,3 +63,34 @@
+@@ -63,3 +63,59 @@
    assert.equal((await a.prepare('SELECT COUNT(*) AS n FROM marks').first()).n,0);assert.equal(f.persistent.prepare('SELECT COUNT(*) AS n FROM perde_durable_journal').get().n,0);
   }finally{f.persistent.close()}
  });
@@ -2386,6 +2405,31 @@ diff --git a/perde-daily/tests/durable-journal.test.mjs b/perde-daily/tests/dura
 +  assert.equal((await recovered.prepare('SELECT COUNT(*) AS n FROM marks').first()).n,1002);
 +  f.kv.values.set(key,newCheckpoint);f.kv.metadata.set(key,newMetadata);
 + }finally{f.persistent.close()}
++});
++
++test('loads streamed checkpoints in odd-sized chunks and replays preferences after a restart',async()=>{
++ const f=fixture();
++ const seed=new SQL.Database();
++ try{
++  seed.run(schema.join(';'));
++  seed.run("INSERT INTO marks VALUES ('perde-household','watched','movie-1','{}',1,1)");
++  const encoded=Buffer.from(gzipSync(seed.export())).toString('base64');
++  f.kv.getWithMetadata=async(key,options)=>{
++   assert.equal(key,'archive.sqlite.b64gz');assert.equal(options.type,'stream');
++   let offset=0;
++   return {value:new ReadableStream({pull(controller){
++    if(offset===encoded.length)return controller.close();
++    const chunk=encoded.slice(offset,offset+127);
++    offset+=chunk.length;controller.enqueue(new TextEncoder().encode(chunk));
++   }}),metadata:{checkpointAt:Date.now()}};
++  };
++  const first=memoryDatabase(f.open(),initSQL,wasm);await first.ready;
++  await first.prepare('INSERT INTO user_preferences VALUES(?,?,?)').bind('perde-owner','{"theme":"dark"}',2).run();
++  const restarted=memoryDatabase(f.open(),initSQL,wasm);await restarted.ready;
++  assert.equal((await restarted.prepare("SELECT item_id FROM marks WHERE kind='watched'").first()).item_id,'movie-1');
++  assert.equal((await restarted.prepare('SELECT data FROM user_preferences').first()).data,'{"theme":"dark"}');
++  assert.equal(restarted.stats.journalReplayed,1);
++ }finally{seed.close();f.persistent.close()}
 +});
 diff --git a/perde-daily/tests/empty-page-continuation.test.mjs b/perde-daily/tests/empty-page-continuation.test.mjs
 --- a/perde-daily/tests/empty-page-continuation.test.mjs
