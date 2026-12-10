@@ -2154,7 +2154,13 @@ diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
  import {snapshotBrowse,snapshotDiscover} from './snapshot-browse.mjs';
  import {supplementalSearch} from './supplemental-search.mjs';
  import application from '../vendor/application.mjs';
-@@ -16,7 +17,7 @@
+@@ -12,11 +13,12 @@
+ import {correctionApi,filterCorrectedIds} from './corrections.mjs';
+ import {durableDatabase,archiveStub} from './store-adapter.mjs';
+ import {personalTools} from './personal-tools.mjs';
+-export {ArchiveStore} from './archive-store.mjs';
++import {nativeMigrationStub} from './native-archive-copy.mjs';
++export {ArchiveStore,NativeArchiveStage} from './archive-store.mjs';
  const json=(data,status=200)=>Response.json(data,{status,headers:{'Cache-Control':'private,no-store'}});
  const redirect=location=>new Response(null,{status:303,headers:{Location:location,'Cache-Control':'no-store'}});
  const ownerId='perde-owner';
@@ -2163,7 +2169,17 @@ diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
  async function backup(env,account) {
    if(['durable','d1','kv'].includes(env.PERDE_STORE)&&env.ARCHIVE_STORE)return archiveStub(env).fetch('https://archive.internal/backup?user='+encodeURIComponent(account.id));
    const [marks,ratings,preferences]=await Promise.all([
-@@ -100,7 +101,13 @@
+@@ -83,7 +85,8 @@
+     if(path==='/api/platform-corrections'&&request.method==='POST'&&account.id!==ownerId)return json({error:'owner_required'},403);
+     try {
+       let response,retainedCount=false;
+-      if(path==='/api/admin/read-budget')response=await archiveStub(env).fetch('https://archive.internal/stats');
++      if(path==='/api/admin/native-copy'&&request.method==='GET')response=await nativeMigrationStub(env).fetch('https://archive.internal/status');
++      else if(path==='/api/admin/read-budget')response=await archiveStub(env).fetch('https://archive.internal/stats');
+       else if(path==='/api/admin/diagnostics'){
+         const tests={ping:'SELECT 1 AS ok',revision:"SELECT MAX(updated_at) AS revision FROM marks WHERE user_id='perde-household'",marks:"SELECT kind,item_id FROM marks WHERE user_id='perde-household' AND active=1 ORDER BY kind,item_id LIMIT 10",preferences:"SELECT user_id FROM user_preferences WHERE user_id='perde-owner'"},results={};
+         for(const [name,sql]of Object.entries(tests))try{const r=await env.DB.prepare(sql).all();results[name]={ok:true,rows:r.results.length}}catch(e){results[name]={ok:false,error:String(e.message).slice(0,400),cause:e.cause?String(e.cause.message).slice(0,400):null}}
+@@ -100,7 +103,13 @@
          response=await snapshotBrowse(request,env);
          if(!response)response=await application.fetch(trusted(request,account),{...env,DB:householdDatabase(env.DB,account.id)},ctx);
        }
@@ -2178,7 +2194,7 @@ diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
        else if(path==='/api/perde-imdb'&&request.method==='GET'){
          const ids=(url.searchParams.get('items')||'').split(',');
          if(ids.length>4||ids.some(id=>!/^(movie|tv)-\d{1,12}$/.test(id)))return json({error:'invalid_items'},400);
-@@ -125,6 +132,13 @@
+@@ -125,6 +134,13 @@
        }
        else if(path==='/api/catalog'&&request.method==='GET'&&url.searchParams.get('path')==='discover/movie'&&/^runtime-(asc|desc)$/.test(url.searchParams.get('perde_sort')||''))response=await runtimeOrdered(request,env,ctx);
        else if(path==='/api/catalog'&&request.method==='GET'&&/^discover\/(movie|tv)$/.test(url.searchParams.get('path')||'')&&(url.searchParams.has('with_runtime.gte')||url.searchParams.has('with_runtime.lte')))response=await runtimeDiscover(request,env,ctx);
@@ -2192,7 +2208,7 @@ diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
        else if(path==='/api/platforms'&&request.method==='GET') response=await platforms(request,env,ctx);
        else if(path==='/api/catalog'&&request.method==='GET'&&/^(movie|tv)\/\d+$/.test(url.searchParams.get('path')||'')) {
          const [type,id]=url.searchParams.get('path').split('/');response=json(await detail(env,type,Number(id),ctx));
-@@ -142,13 +156,19 @@
+@@ -142,13 +158,19 @@
          const rows=await env.DB.prepare('SELECT snapshot FROM catalog WHERE adult=0 ORDER BY detail_at DESC LIMIT 100').all();response=json({results:rows.results.map(x=>JSON.parse(x.snapshot))});
        } else {
          let applicationRequest=request;
@@ -2215,6 +2231,21 @@ diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
        }
        if(response.ok&&retainedCount){
          const data=await response.json();if(Array.isArray(data.source_ids)){const ids=await filterCorrectedIds(env,data.source_ids,url.searchParams),rows=await env.DB.prepare("SELECT item_id,kind FROM marks WHERE user_id=? AND active=1 AND kind IN ('watched','hidden') AND item_id IN(SELECT value FROM json_each(?))").bind(ARCHIVE,JSON.stringify(ids)).all(),excluded=new Set(rows.results.filter(x=>x.kind==='hidden'||url.searchParams.get('hide_watched')==='1').map(x=>x.item_id));data.source_ids=ids;data.source_total_delta=ids.length;data.source_remaining_delta=ids.filter(id=>!excluded.has(id)).length}response=json(data);
+@@ -172,7 +194,13 @@
+       return secured;
+     } catch { return json({error:'İşlem tamamlanamadı. Yönetim sayfasından güncelleme ve veritabanı durumunu kontrol edin.'},503); }
+   },
+-  async scheduled(event,env,ctx) { if(['durable','d1','kv'].includes(env.PERDE_STORE)&&env.ARCHIVE_STORE)env={...env,DB:durableDatabase(archiveStub(env))};if(env.PERDE_MIGRATING!=='true')ctx.waitUntil(refresh(env)); }
++  async scheduled(event,env,ctx) {
++    if(env.PERDE_STORE==='kv'&&env.PERDE_MIGRATING!=='true'&&env.NATIVE_ARCHIVE)ctx.waitUntil(
++      nativeMigrationStub(env).fetch('https://archive.internal/copy',{method:'POST'})
++        .then(response=>{if(!response.ok)console.error('Perde native baseline copy could not finish this batch');})
++        .catch(()=>console.error('Perde native baseline copy could not finish this batch'))
++    );
++    if(['durable','d1','kv'].includes(env.PERDE_STORE)&&env.ARCHIVE_STORE)env={...env,DB:durableDatabase(archiveStub(env))};if(env.PERDE_MIGRATING!=='true')ctx.waitUntil(refresh(env)); }
+ };
+ 
+ 
 diff --git a/perde-daily/tests/bulk-marks.test.mjs b/perde-daily/tests/bulk-marks.test.mjs
 --- a/perde-daily/tests/bulk-marks.test.mjs
 +++ b/perde-daily/tests/bulk-marks.test.mjs
@@ -3026,3 +3057,174 @@ diff --git a/perde-daily/vendor/sqlite-runtime.cjs b/perde-daily/vendor/sqlite-r
  function X(a,b,d){a=ab("/dev/"+a);var c=wb(!!b,!!d);X.Jb??(X.Jb=64);var e=X.Jb++<<8|0;lb(e,{open(g){g.seekable=!1},close(){d?.buffer?.length&&d(10)},read(g,n,r,v){for(var l=0,z=0;z<v;z++){try{var F=b()}catch(ba){throw new O(29);}if(F===void 0&&!l)throw new O(6);if(F===null||F===void 0)break;l++;n[r+z]=F}l&&(g.node.atime=Date.now());return l},write(g,n,r,v){for(var l=0;l<v;l++)try{d(n[r+l])}catch(z){throw new O(29);}v&&(g.node.mtime=g.node.ctime=Date.now());return l}});Yb(a,c,e)}var Y={},I,J,L;
  function Kc(a,b,d=!1){if(b.charAt(0)==="/")return b;a=a===-100?"/":V(a).path;if(b.length==0){if(!d)throw new O(44);return a}return a+"/"+b}
  function Lc(a,b){J[a>>2]=b.dev;J[a+4>>2]=b.mode;J[a+8>>2]=b.nlink;J[a+12>>2]=b.uid;J[a+16>>2]=b.gid;J[a+20>>2]=b.rdev;L[a+24>>3]=BigInt(b.size);I[a+32>>2]=4096;I[a+36>>2]=b.blocks;var d=b.atimeMs??b.atime.getTime(),c=b.mtimeMs??b.mtime.getTime(),e=b.ctimeMs??b.ctime.getTime();L[a+40>>3]=BigInt(Math.floor(d/1E3));J[a+48>>2]=Math.floor(d%1E3*1E6);L[a+56>>3]=BigInt(Math.floor(c/1E3));J[a+64>>2]=Math.floor(c%1E3*1E6);L[a+72>>3]=BigInt(Math.floor(e/1E3));J[a+80>>2]=Math.floor(e%1E3*1E6);L[a+88>>3]=BigInt(b.ino);
+diff --git a/perde-daily/src/native-archive-copy.mjs b/perde-daily/src/native-archive-copy.mjs
+new file mode 100644
+--- /dev/null
++++ b/perde-daily/src/native-archive-copy.mjs
+@@ -0,0 +1,47 @@
++import {archiveStub,durableDatabase} from './store-adapter.mjs';
++
++const tables = [
++ ['marks','user_id,kind,item_id','data,active,updated_at'],
++ ['personal_ratings','user_id,item_id','rating,data,updated_at'],
++ ['user_preferences','user_id','data,updated_at'],
++ ['account_bootstrap','user_id','initialized_at'],
++ ['platform_corrections','item_id,provider_id','blocked,note,updated_at']
++];
++const pageSize = 100;
++export function nativeMigrationStub(env) {
++ return env.NATIVE_ARCHIVE.get(env.NATIVE_ARCHIVE.idFromName('household-native-v1'));
++}
++
++export async function copyNativeArchivePage(storage,source,now=Date.now()) {
++ const sql=storage.sql;
++ const day=new Date(now).toISOString().slice(0,10);
++ const current=sql.exec("SELECT * FROM perde_native_copy WHERE id=1").toArray()[0];
++ const state=current||{table_index:0,cursor:'null',copied:0,day:'',pages:0};
++ if(state.table_index>=tables.length||(state.day===day&&state.pages>=96))return;
++ const [table,keySpec,valueSpec]=tables[state.table_index];
++ const keys=keySpec.split(',');
++ const columns=[...keys,...valueSpec.split(',')];
++ const cursor=JSON.parse(state.cursor);
++ const where=cursor?' WHERE ('+keys.join(',')+') > ('+keys.map(()=>'?').join(',')+')':'';
++ const statement=source.prepare('SELECT '+columns.join(',')+' FROM '+table+where+' ORDER BY '+keys.join(',')+' LIMIT ?');
++ const {results:rows}=await statement.bind(...(cursor||[]),pageSize).all();
++ storage.transactionSync(()=>{
++  const latest=sql.exec("SELECT * FROM perde_native_copy WHERE id=1").toArray()[0];
++  if(JSON.stringify(latest)!==JSON.stringify(current))return;
++  const statement='INSERT INTO '+table+'('+columns.join(',')+') VALUES('+columns.map(()=>'?').join(',')+') ON CONFLICT DO NOTHING';
++  for(const row of rows)sql.exec(statement,...columns.map(column=>row[column]));
++  const finished=rows.length<pageSize;
++  const next=finished?null:keys.map(key=>rows.at(-1)[key]);
++  sql.exec("INSERT INTO perde_native_copy VALUES(1,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET table_index=excluded.table_index,cursor=excluded.cursor,copied=excluded.copied,day=excluded.day,pages=excluded.pages,last_copy=excluded.last_copy",
++   state.table_index+Number(finished),JSON.stringify(next),state.copied+rows.length,day,(state.day===day?state.pages:0)+1,new Date(now).toISOString());
++ });
++}
++
++export function nativeCopyStatus(storage) {
++ const row=storage.sql.exec("SELECT table_index,copied,day,pages,last_copy FROM perde_native_copy WHERE id=1").toArray()[0];
++ return row?{...row,stage:row.table_index===tables.length?'baseline_copied':'copying'}:{stage:'waiting',copied:0};
++}
++
++export function copyFromLiveArchive(storage,env) {
++ return copyNativeArchivePage(storage,durableDatabase(archiveStub(env)));
++}
+diff --git a/perde-daily/src/archive-store.mjs b/perde-daily/src/archive-store.mjs
+--- a/perde-daily/src/archive-store.mjs
++++ b/perde-daily/src/archive-store.mjs
+@@ -1,4 +1,5 @@
+ import {DurableObject} from 'cloudflare:workers';
++import {copyFromLiveArchive,nativeCopyStatus} from './native-archive-copy.mjs';
+ const SCHEMA=[
+  "CREATE TABLE IF NOT EXISTS marks(user_id TEXT NOT NULL,kind TEXT NOT NULL,item_id TEXT NOT NULL,data TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1,updated_at INTEGER NOT NULL,PRIMARY KEY(user_id,kind,item_id)) WITHOUT ROWID",
+  'CREATE INDEX IF NOT EXISTS marks_user_active_item ON marks(user_id,active,item_id,kind)',
+@@ -104,3 +105,17 @@
+  }
+ }
+ 
++
++export class NativeArchiveStage extends DurableObject {
++ constructor(ctx,env){
++  super(ctx,env);this.ctx=ctx;this.env=env;
++  for(const schema of SCHEMA)ctx.storage.sql.exec(schema);
++  ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS perde_native_copy(id INTEGER PRIMARY KEY,table_index INTEGER NOT NULL,cursor TEXT NOT NULL,copied INTEGER NOT NULL,day TEXT NOT NULL,pages INTEGER NOT NULL,last_copy TEXT NOT NULL)");
++ }
++ async fetch(request){
++  const path=new URL(request.url).pathname;
++  if(path==='/copy'&&request.method==='POST')await copyFromLiveArchive(this.ctx.storage,this.env);
++  else if(path!=='/status'||request.method!=='GET')return new Response(null,{status:404});
++  return Response.json(nativeCopyStatus(this.ctx.storage));
++ }
++}
+diff --git a/perde-daily/tests/native-archive-copy.test.mjs b/perde-daily/tests/native-archive-copy.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/perde-daily/tests/native-archive-copy.test.mjs
+@@ -0,0 +1,52 @@
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import {DatabaseSync} from 'node:sqlite';
++import {readFile} from 'node:fs/promises';
++import vm from 'node:vm';
++import {copyNativeArchivePage,nativeCopyStatus} from '../src/native-archive-copy.mjs';
++
++const sourceFile=await readFile(new URL('../src/archive-store.mjs',import.meta.url),'utf8');
++const schema=vm.runInNewContext(sourceFile.slice(sourceFile.indexOf('const SCHEMA=')+13,sourceFile.indexOf('const IMPORT=')).trim().slice(0,-1));
++function storage(db) {
++ return {sql:{exec(sql,...args){const rows=db.prepare(sql).all(...args);return {toArray:()=>rows}}},
++  transactionSync(fn){db.exec('BEGIN');try{fn();db.exec('COMMIT')}catch(error){db.exec('ROLLBACK');throw error}}};
++}
++function fixture(){
++ const origin=new DatabaseSync(':memory:'),target=new DatabaseSync(':memory:');
++ for(const db of [origin,target])db.exec(schema.join(';'));
++ target.exec("CREATE TABLE perde_native_copy(id INTEGER PRIMARY KEY,table_index INTEGER,cursor TEXT,copied INTEGER,day TEXT,pages INTEGER,last_copy TEXT)");
++ const insert=origin.prepare('INSERT INTO marks VALUES(?,?,?,?,?,?)');
++ for(let i=0;i<215;i++)insert.run('perde-household','watched','movie-'+i,'{}',Number(i%2===0),i);
++ origin.exec(`INSERT INTO user_preferences VALUES ('perde-owner','{"owner":true}',1), ('perde-viewer','{"owner":false}',2);
++ INSERT INTO personal_ratings VALUES ('perde-owner','movie-1',8,'{}',3);
++ INSERT INTO account_bootstrap VALUES ('perde-owner',4);
++ INSERT INTO platform_corrections VALUES ('movie-1',3,1,'test',5);`);
++ return {origin,target,source:{prepare(sql){return{bind(...args){return{all:async()=>({results:origin.prepare(sql).all(...args)})}}}}}};
++}
++test('migration resumes in bounded pages, preserves private rows, and never mutates its source',async()=>{
++ const {origin,target,source}=fixture();
++ try{
++  const clock=Date.parse('2026-12-10T07:00:00Z');
++  await copyNativeArchivePage(storage(target),source,clock);
++  assert.equal(nativeCopyStatus(storage(target)).copied,100);
++  await Promise.all([copyNativeArchivePage(storage(target),source,clock),copyNativeArchivePage(storage(target),source,clock)]);
++  assert.equal(nativeCopyStatus(storage(target)).copied,200);
++  for(let i=0;i<6;i++)await copyNativeArchivePage(storage(target),source,clock);
++  assert.equal(nativeCopyStatus(storage(target)).stage,'baseline_copied');
++  for(const table of ['marks','personal_ratings','user_preferences','account_bootstrap','platform_corrections']){
++   const query='SELECT * FROM '+table+' ORDER BY 1,2';
++   assert.deepEqual(target.prepare(query).all(),origin.prepare(query).all());
++  }
++ }finally{origin.close();target.close()}
++});
++test('pauses before the daily page budget and resumes after UTC midnight',async()=>{
++ const {origin,target,source}=fixture();
++ try{
++  target.exec("INSERT INTO perde_native_copy VALUES(1,0,'null',0,'2026-12-10',96,'')");
++  await copyNativeArchivePage(storage(target),source,Date.parse('2026-12-10T23:55Z'));
++  assert.equal(nativeCopyStatus(storage(target)).copied,0);
++  await copyNativeArchivePage(storage(target),source,Date.parse('2026-12-11T00:05Z'));
++  assert.equal(nativeCopyStatus(storage(target)).copied,100);
++ }finally{origin.close();target.close()}
++});
++
+diff --git a/perde-daily/tests/archive-store.test.mjs b/perde-daily/tests/archive-store.test.mjs
+--- a/perde-daily/tests/archive-store.test.mjs
++++ b/perde-daily/tests/archive-store.test.mjs
+@@ -1,5 +1,5 @@
+ import test from 'node:test';import assert from 'node:assert/strict';import {DatabaseSync} from 'node:sqlite';import {readFile} from 'node:fs/promises';
+-const source=(await readFile(new URL('../src/archive-store.mjs',import.meta.url),'utf8')).replace("import {DurableObject} from 'cloudflare:workers';",'class DurableObject {}');
++const source=(await readFile(new URL('../src/archive-store.mjs',import.meta.url),'utf8')).replace("import {DurableObject} from 'cloudflare:workers';",'class DurableObject {}').replace("'./native-archive-copy.mjs'",JSON.stringify(new URL('../src/native-archive-copy.mjs',import.meta.url).href));
+ const {ArchiveStore}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
+ function fixture(){const db=new DatabaseSync(':memory:');let markReads=0;const storage={sql:{exec(sql,...args){if(/^SELECT item_id FROM marks/i.test(sql))markReads++;const before=db.prepare('SELECT total_changes() AS n').get().n,stmt=db.prepare(sql),results=stmt.all(...args);const cursor={columnNames:stmt.columns().map(c=>c.name),toArray:()=>results,rowsRead:results.length,rowsWritten:db.prepare('SELECT total_changes() AS n').get().n-before,[Symbol.iterator]:()=>results[Symbol.iterator]()};return cursor}},transactionSync(fn){db.exec('BEGIN');try{const value=fn();db.exec('COMMIT');return value}catch(e){db.exec('ROLLBACK');throw e}}};const store=new ArchiveStore({storage},{});const call=async(path,body)=>store.fetch(new Request('https://archive.internal'+path,{method:'POST',body:JSON.stringify(body)}));return{db,store,call,reads:()=>markReads}}
+ const item={id:'movie-550',title:'Türkçe ve "alıntı"',type:'movie'},row={user_id:'perde-household',kind:'watched',item_id:'movie-550',data:JSON.stringify(item),active:1,updated_at:1};
+diff --git a/perde-daily/wrangler.jsonc b/perde-daily/wrangler.jsonc
+--- a/perde-daily/wrangler.jsonc
++++ b/perde-daily/wrangler.jsonc
+@@ -29,6 +29,10 @@
+       {
+         "name": "ARCHIVE_STORE",
+         "class_name": "ArchiveStore"
++      },
++      {
++        "name": "NATIVE_ARCHIVE",
++        "class_name": "NativeArchiveStage"
+       }
+     ]
+   },
+@@ -38,6 +42,10 @@
+       "new_sqlite_classes": [
+         "ArchiveStore"
+       ]
++    },
++    {
++      "tag": "native-archive-stage-v1",
++      "new_sqlite_classes": ["NativeArchiveStage"]
+     }
+   ],
+   "vars": {
