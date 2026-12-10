@@ -3061,7 +3061,7 @@ diff --git a/perde-daily/src/native-archive-copy.mjs b/perde-daily/src/native-ar
 new file mode 100644
 --- /dev/null
 +++ b/perde-daily/src/native-archive-copy.mjs
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,49 @@
 +import {archiveStub,durableDatabase} from './store-adapter.mjs';
 +
 +const tables = [
@@ -3071,7 +3071,9 @@ new file mode 100644
 + ['account_bootstrap','user_id','initialized_at'],
 + ['platform_corrections','item_id,provider_id','blocked,note,updated_at']
 +];
-+const pageSize = 100;
++// A marks row updates at most three SQLite rows including its indexes.
++// 200 rows per tick leaves over 40,000 daily writes for the existing archive.
++const pageSize = 200;
 +export function nativeMigrationStub(env) {
 + return env.NATIVE_ARCHIVE.get(env.NATIVE_ARCHIVE.idFromName('household-native-v1'));
 +}
@@ -3118,6 +3120,15 @@ diff --git a/perde-daily/src/archive-store.mjs b/perde-daily/src/archive-store.m
  const SCHEMA=[
   "CREATE TABLE IF NOT EXISTS marks(user_id TEXT NOT NULL,kind TEXT NOT NULL,item_id TEXT NOT NULL,data TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1,updated_at INTEGER NOT NULL,PRIMARY KEY(user_id,kind,item_id)) WITHOUT ROWID",
   'CREATE INDEX IF NOT EXISTS marks_user_active_item ON marks(user_id,active,item_id,kind)',
+@@ -20,7 +21,7 @@
+ export class ArchiveStore extends DurableObject{
+  constructor(ctx,env){super(ctx,env);this.state=ctx;this.env=env;this.memo=new Map();this.memoBytes=0;this.stats={storage:env.PERDE_STORE||'durable',queries:0,cacheHits:0,rowsRead:0,rowsWritten:0,maxRowsRead:0};this.remote=env.PERDE_STORE==='d1'?env.PERSONAL_DB:null;
+   if(env.PERDE_STORE==='kv'){
+-   const pending=import('./kv-sql.mjs').then(m=>m.kvDatabase(env.ARCHIVE_KV,()=>{this.memo.clear();this.memoBytes=0},ctx.storage));this.kvPending=pending;
++   const pending=import('./kv-sql.mjs').then(m=>m.kvDatabase(env.ARCHIVE_KV,()=>{this.memo.clear();this.memoBytes=0},ctx.storage,Boolean(env.NATIVE_ARCHIVE)));this.kvPending=pending;
+    const statement=(sql,params=[])=>({sql,params,bind(...values){return statement(sql,values)},async all(){return(await pending).prepare(sql).bind(...params).all()},async run(){return this.all()},async first(column){const row=(await this.all()).results[0];return row?(column?row[column]:row):null},async raw(options){const d=await this.all(),rows=d.results.map(r=>d.columns.map(k=>r[k]));return options?.columnNames?[d.columns,...rows]:rows}});
+    this.remote={prepare:sql=>statement(sql),async batch(statements){return(await pending).batch(statements)},async exec(sql){return(await pending).prepare(sql).all()}};
+   }
 @@ -104,3 +105,17 @@
   }
  }
@@ -3159,7 +3170,7 @@ new file mode 100644
 + for(const db of [origin,target])db.exec(schema.join(';'));
 + target.exec("CREATE TABLE perde_native_copy(id INTEGER PRIMARY KEY,table_index INTEGER,cursor TEXT,copied INTEGER,day TEXT,pages INTEGER,last_copy TEXT)");
 + const insert=origin.prepare('INSERT INTO marks VALUES(?,?,?,?,?,?)');
-+ for(let i=0;i<215;i++)insert.run('perde-household','watched','movie-'+i,'{}',Number(i%2===0),i);
++ for(let i=0;i<415;i++)insert.run('perde-household','watched','movie-'+i,'{}',Number(i%2===0),i);
 + origin.exec(`INSERT INTO user_preferences VALUES ('perde-owner','{"owner":true}',1), ('perde-viewer','{"owner":false}',2);
 + INSERT INTO personal_ratings VALUES ('perde-owner','movie-1',8,'{}',3);
 + INSERT INTO account_bootstrap VALUES ('perde-owner',4);
@@ -3171,9 +3182,9 @@ new file mode 100644
 + try{
 +  const clock=Date.parse('2026-12-10T07:00:00Z');
 +  await copyNativeArchivePage(storage(target),source,clock);
-+  assert.equal(nativeCopyStatus(storage(target)).copied,100);
-+  await Promise.all([copyNativeArchivePage(storage(target),source,clock),copyNativeArchivePage(storage(target),source,clock)]);
 +  assert.equal(nativeCopyStatus(storage(target)).copied,200);
++  await Promise.all([copyNativeArchivePage(storage(target),source,clock),copyNativeArchivePage(storage(target),source,clock)]);
++  assert.equal(nativeCopyStatus(storage(target)).copied,400);
 +  for(let i=0;i<6;i++)await copyNativeArchivePage(storage(target),source,clock);
 +  assert.equal(nativeCopyStatus(storage(target)).stage,'baseline_copied');
 +  for(const table of ['marks','personal_ratings','user_preferences','account_bootstrap','platform_corrections']){
@@ -3189,7 +3200,7 @@ new file mode 100644
 +  await copyNativeArchivePage(storage(target),source,Date.parse('2026-12-10T23:55Z'));
 +  assert.equal(nativeCopyStatus(storage(target)).copied,0);
 +  await copyNativeArchivePage(storage(target),source,Date.parse('2026-12-11T00:05Z'));
-+  assert.equal(nativeCopyStatus(storage(target)).copied,100);
++  assert.equal(nativeCopyStatus(storage(target)).copied,200);
 + }finally{origin.close();target.close()}
 +});
 +
@@ -3228,3 +3239,16 @@ diff --git a/perde-daily/wrangler.jsonc b/perde-daily/wrangler.jsonc
      }
    ],
    "vars": {
+diff --git a/perde-daily/src/kv-sql.mjs b/perde-daily/src/kv-sql.mjs
+--- a/perde-daily/src/kv-sql.mjs
++++ b/perde-daily/src/kv-sql.mjs
+@@ -2,7 +2,7 @@
+ import wasm from '../vendor/sqlite-runtime.wasm';
+ import {memoryDatabase} from './memory-sql.mjs';
+ import {durableJournalNamespace} from './durable-journal.mjs';
+-export function kvDatabase(namespace,onReplay,storage){
+- const journal=durableJournalNamespace(namespace,storage),db=memoryDatabase(journal,initSQL,wasm,onReplay);
++export function kvDatabase(namespace,onReplay,storage,preserveJournal=false){
++ const journal=durableJournalNamespace(namespace,storage),db=memoryDatabase(preserveJournal?{...journal,delete:undefined}:journal,initSQL,wasm,onReplay);
+  Object.assign(db.stats,{journalBackend:'durable_sql',journalSql:journal.stats});return db;
+ }
