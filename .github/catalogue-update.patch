@@ -2169,7 +2169,21 @@ diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
  async function backup(env,account) {
    if(['durable','d1','kv'].includes(env.PERDE_STORE)&&env.ARCHIVE_STORE)return archiveStub(env).fetch('https://archive.internal/backup?user='+encodeURIComponent(account.id));
    const [marks,ratings,preferences]=await Promise.all([
-@@ -83,7 +85,8 @@
+@@ -35,6 +37,13 @@
+ const html=value=>new Response(value,{headers:{'Content-Type':'text/html; charset=utf-8','Cache-Control':'private,no-store'}});
+ async function dataStatus(env){const read=async path=>{try{const r=await env.ASSETS.fetch(new Request('https://assets.invalid/'+path));return r.ok?await r.json():null}catch{return null}};const [catalogue,imdb,daily,platforms]=await Promise.all(['catalogue/manifest.json','imdb/manifest.json','daily-status.json','platform-snapshots/manifest.json'].map(read));return{catalogue:catalogue?{snapshot:catalogue.snapshot,total:catalogue.total}:null,imdb:imdb?{snapshot:imdb.snapshot,count:imdb.count}:null,platforms:platforms?{snapshot:platforms.snapshot,count:platforms.count,currentlyAvailable:platforms.currently_available,changes:platforms.changes,checkedAt:platforms.built_at}:null,lastBuild:daily?.built_at||null,automationVerified:daily?.execution_origin==='github_actions'&&Boolean(platforms)&&daily?.platforms?.snapshot===platforms.snapshot}}
+ 
++async function runMaintenance(env){
++  if(env.PERDE_STORE!=='kv'||!env.ARCHIVE_STORE)return refresh(env);
++  const result=await archiveStub(env).fetch('https://archive.internal/maintenance/run',{method:'POST'});
++  if(!result.ok)throw Error('maintenance_failed');
++  return result.json();
++}
++
+ export default {
+   async fetch(request,env,ctx) {
+     const url=new URL(request.url), path=url.pathname;
+@@ -83,7 +92,8 @@
      if(path==='/api/platform-corrections'&&request.method==='POST'&&account.id!==ownerId)return json({error:'owner_required'},403);
      try {
        let response,retainedCount=false;
@@ -2179,7 +2193,7 @@ diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
        else if(path==='/api/admin/diagnostics'){
          const tests={ping:'SELECT 1 AS ok',revision:"SELECT MAX(updated_at) AS revision FROM marks WHERE user_id='perde-household'",marks:"SELECT kind,item_id FROM marks WHERE user_id='perde-household' AND active=1 ORDER BY kind,item_id LIMIT 10",preferences:"SELECT user_id FROM user_preferences WHERE user_id='perde-owner'"},results={};
          for(const [name,sql]of Object.entries(tests))try{const r=await env.DB.prepare(sql).all();results[name]={ok:true,rows:r.results.length}}catch(e){results[name]={ok:false,error:String(e.message).slice(0,400),cause:e.cause?String(e.cause.message).slice(0,400):null}}
-@@ -100,7 +103,13 @@
+@@ -100,7 +110,13 @@
          response=await snapshotBrowse(request,env);
          if(!response)response=await application.fetch(trusted(request,account),{...env,DB:householdDatabase(env.DB,account.id)},ctx);
        }
@@ -2194,7 +2208,7 @@ diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
        else if(path==='/api/perde-imdb'&&request.method==='GET'){
          const ids=(url.searchParams.get('items')||'').split(',');
          if(ids.length>4||ids.some(id=>!/^(movie|tv)-\d{1,12}$/.test(id)))return json({error:'invalid_items'},400);
-@@ -125,6 +134,13 @@
+@@ -125,6 +141,13 @@
        }
        else if(path==='/api/catalog'&&request.method==='GET'&&url.searchParams.get('path')==='discover/movie'&&/^runtime-(asc|desc)$/.test(url.searchParams.get('perde_sort')||''))response=await runtimeOrdered(request,env,ctx);
        else if(path==='/api/catalog'&&request.method==='GET'&&/^discover\/(movie|tv)$/.test(url.searchParams.get('path')||'')&&(url.searchParams.has('with_runtime.gte')||url.searchParams.has('with_runtime.lte')))response=await runtimeDiscover(request,env,ctx);
@@ -2208,7 +2222,27 @@ diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
        else if(path==='/api/platforms'&&request.method==='GET') response=await platforms(request,env,ctx);
        else if(path==='/api/catalog'&&request.method==='GET'&&/^(movie|tv)\/\d+$/.test(url.searchParams.get('path')||'')) {
          const [type,id]=url.searchParams.get('path').split('/');response=json(await detail(env,type,Number(id),ctx));
-@@ -142,13 +158,19 @@
+@@ -132,23 +155,36 @@
+       else if(path==='/api/backup'&&request.method==='GET') response=await backup(env,account);
+       else if(path==='/yonetim') response=html(admin.replace('Tam katalog 31 Ekim 2026 tarihli statik arşivdir; tamamı her gün yenilenmez.','Tam katalog, IMDb ve Türkiye platform bilgileri her gün Türkiye saatiyle 12.17 için ayarlı GitHub göreviyle yenilenir. İş kuyruğu başlangıcı geciktirebilir. Bu düğme yalnız küçük ek yenilemeyi çalıştırır; tam günlük görevin sonucu GitHub Actions sayfasındadır.'));
+       else if(path==='/guncel') response=html(recentPage);
+-      else if(path==='/api/admin/refresh'&&request.method==='POST') response=json(await refresh(env));
++      else if(path==='/api/admin/refresh'&&request.method==='POST') response=json(await runMaintenance(env));
+       else if(path==='/api/admin/status'&&request.method==='GET') {
+-        const row=await env.DB.prepare('SELECT data FROM maintenance_state WHERE id=?').bind('refresh').first();
++        const stored=env.PERDE_STORE==='kv'&&env.ARCHIVE_STORE
++          ? await archiveStub(env).fetch('https://archive.internal/maintenance/status').then(result=>result.ok?result.json():null)
++          : null;
++        const row=stored?null:await env.DB.prepare('SELECT data FROM maintenance_state WHERE id=?').bind('refresh').first();
+         const counts=await env.DB.prepare('SELECT kind,COUNT(*) AS count FROM marks WHERE user_id=? AND active=1 GROUP BY kind').bind(ARCHIVE).all();
+-        response=json({independent:true,scheduled:row?JSON.parse(row.data):{status:'not_run'},lists:counts.results,tmdbConfigured:!!env.TMDB_API_KEY,data:await dataStatus(env)});
++        response=json({independent:true,scheduled:stored||(row?JSON.parse(row.data):{status:'not_run'}),lists:counts.results,tmdbConfigured:!!env.TMDB_API_KEY,data:await dataStatus(env)});
+       } else if(path==='/api/recent'&&request.method==='GET') {
++        if(env.PERDE_STORE==='kv'&&env.ARCHIVE_STORE){
++          const result=await archiveStub(env).fetch('https://archive.internal/maintenance/recent');
++          if(result.ok){const results=await result.json();if(results.length)return json({results});}
++        }
+         try{const r=await env.ASSETS.fetch(new Request('https://assets.invalid/platform-snapshots/recent.json'));if(r.ok)return json(await r.json())}catch{}
          const rows=await env.DB.prepare('SELECT snapshot FROM catalog WHERE adult=0 ORDER BY detail_at DESC LIMIT 100').all();response=json({results:rows.results.map(x=>JSON.parse(x.snapshot))});
        } else {
          let applicationRequest=request;
@@ -2231,7 +2265,7 @@ diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
        }
        if(response.ok&&retainedCount){
          const data=await response.json();if(Array.isArray(data.source_ids)){const ids=await filterCorrectedIds(env,data.source_ids,url.searchParams),rows=await env.DB.prepare("SELECT item_id,kind FROM marks WHERE user_id=? AND active=1 AND kind IN ('watched','hidden') AND item_id IN(SELECT value FROM json_each(?))").bind(ARCHIVE,JSON.stringify(ids)).all(),excluded=new Set(rows.results.filter(x=>x.kind==='hidden'||url.searchParams.get('hide_watched')==='1').map(x=>x.item_id));data.source_ids=ids;data.source_total_delta=ids.length;data.source_remaining_delta=ids.filter(id=>!excluded.has(id)).length}response=json(data);
-@@ -172,7 +194,13 @@
+@@ -172,7 +208,13 @@
        return secured;
      } catch { return json({error:'İşlem tamamlanamadı. Yönetim sayfasından güncelleme ve veritabanı durumunu kontrol edin.'},503); }
    },
@@ -2242,7 +2276,7 @@ diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
 +        .then(response=>{if(!response.ok)console.error('Perde native baseline copy could not finish this batch');})
 +        .catch(()=>console.error('Perde native baseline copy could not finish this batch'))
 +    );
-+    if(['durable','d1','kv'].includes(env.PERDE_STORE)&&env.ARCHIVE_STORE)env={...env,DB:durableDatabase(archiveStub(env))};if(env.PERDE_MIGRATING!=='true')ctx.waitUntil(refresh(env)); }
++    if(['durable','d1','kv'].includes(env.PERDE_STORE)&&env.ARCHIVE_STORE)env={...env,DB:durableDatabase(archiveStub(env))};if(env.PERDE_MIGRATING!=='true')ctx.waitUntil(runMaintenance(env)); }
  };
  
  
@@ -3114,22 +3148,51 @@ new file mode 100644
 diff --git a/perde-daily/src/archive-store.mjs b/perde-daily/src/archive-store.mjs
 --- a/perde-daily/src/archive-store.mjs
 +++ b/perde-daily/src/archive-store.mjs
-@@ -1,4 +1,5 @@
+@@ -1,4 +1,6 @@
  import {DurableObject} from 'cloudflare:workers';
 +import {copyFromLiveArchive,nativeCopyStatus} from './native-archive-copy.mjs';
++import {refresh} from './maintenance.mjs';
  const SCHEMA=[
   "CREATE TABLE IF NOT EXISTS marks(user_id TEXT NOT NULL,kind TEXT NOT NULL,item_id TEXT NOT NULL,data TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1,updated_at INTEGER NOT NULL,PRIMARY KEY(user_id,kind,item_id)) WITHOUT ROWID",
   'CREATE INDEX IF NOT EXISTS marks_user_active_item ON marks(user_id,active,item_id,kind)',
-@@ -20,7 +21,7 @@
+@@ -20,11 +22,12 @@
  export class ArchiveStore extends DurableObject{
   constructor(ctx,env){super(ctx,env);this.state=ctx;this.env=env;this.memo=new Map();this.memoBytes=0;this.stats={storage:env.PERDE_STORE||'durable',queries:0,cacheHits:0,rowsRead:0,rowsWritten:0,maxRowsRead:0};this.remote=env.PERDE_STORE==='d1'?env.PERSONAL_DB:null;
    if(env.PERDE_STORE==='kv'){
 -   const pending=import('./kv-sql.mjs').then(m=>m.kvDatabase(env.ARCHIVE_KV,()=>{this.memo.clear();this.memoBytes=0},ctx.storage));this.kvPending=pending;
-+   const pending=import('./kv-sql.mjs').then(m=>m.kvDatabase(env.ARCHIVE_KV,()=>{this.memo.clear();this.memoBytes=0},ctx.storage,Boolean(env.NATIVE_ARCHIVE)));this.kvPending=pending;
-    const statement=(sql,params=[])=>({sql,params,bind(...values){return statement(sql,values)},async all(){return(await pending).prepare(sql).bind(...params).all()},async run(){return this.all()},async first(column){const row=(await this.all()).results[0];return row?(column?row[column]:row):null},async raw(options){const d=await this.all(),rows=d.results.map(r=>d.columns.map(k=>r[k]));return options?.columnNames?[d.columns,...rows]:rows}});
-    this.remote={prepare:sql=>statement(sql),async batch(statements){return(await pending).batch(statements)},async exec(sql){return(await pending).prepare(sql).all()}};
+-   const statement=(sql,params=[])=>({sql,params,bind(...values){return statement(sql,values)},async all(){return(await pending).prepare(sql).bind(...params).all()},async run(){return this.all()},async first(column){const row=(await this.all()).results[0];return row?(column?row[column]:row):null},async raw(options){const d=await this.all(),rows=d.results.map(r=>d.columns.map(k=>r[k]));return options?.columnNames?[d.columns,...rows]:rows}});
+-   this.remote={prepare:sql=>statement(sql),async batch(statements){return(await pending).batch(statements)},async exec(sql){return(await pending).prepare(sql).all()}};
++   const pending=()=>this.kvPending??=import('./kv-sql.mjs').then(m=>m.kvDatabase(env.ARCHIVE_KV,()=>{this.memo.clear();this.memoBytes=0},ctx.storage,Boolean(env.NATIVE_ARCHIVE)));this.openKv=pending;
++   const statement=(sql,params=[])=>({sql,params,bind(...values){return statement(sql,values)},async all(){return(await pending()).prepare(sql).bind(...params).all()},async run(){return this.all()},async first(column){const row=(await this.all()).results[0];return row?(column?row[column]:row):null},async raw(options){const d=await this.all(),rows=d.results.map(r=>d.columns.map(k=>r[k]));return options?.columnNames?[d.columns,...rows]:rows}});
++   this.remote={prepare:sql=>statement(sql),async batch(statements){return(await pending()).batch(statements)},async exec(sql){return(await pending()).prepare(sql).all()}};
    }
-@@ -104,3 +105,17 @@
+-  if(!this.remote)for(const sql of SCHEMA)ctx.storage.sql.exec(sql)
++  if(!this.remote)for(const sql of SCHEMA)ctx.storage.sql.exec(sql);
++  else if(env.PERDE_STORE==='kv')for(const sql of SCHEMA)if(/\b(catalog|watch_availability|perde_metadata|maintenance_state)\b/.test(sql))ctx.storage.sql.exec(sql);
+  }
+  execute(sql,params=[]){
+    if(this.remote){
+@@ -73,7 +76,18 @@
+  async fetch(request){
+    const url=new URL(request.url);
+    try{
+-     if(url.pathname==='/stats'){const kv=this.kvPending?await this.kvPending:null;if(kv)await kv.ready;return Response.json({...this.stats,...(kv?{kv:kv.stats}:{})},{headers:{'Cache-Control':'no-store'}})}
++     if(url.pathname==='/maintenance/recent'&&request.method==='GET'){
++       const rows=this.state.storage.sql.exec('SELECT snapshot FROM catalog WHERE adult=0 ORDER BY detail_at DESC LIMIT 100').toArray();
++       return Response.json(rows.map(row=>JSON.parse(row.snapshot)));
++     }
++     if(url.pathname==='/maintenance/status'&&request.method==='GET'){
++       const row=this.state.storage.sql.exec("SELECT data FROM maintenance_state WHERE id='refresh'").toArray()[0];
++       return Response.json(row?JSON.parse(row.data):null);
++     }
++     if(url.pathname==='/maintenance/run'&&request.method==='POST'){
++       return Response.json(await refresh({...this.env,DB:maintenanceDatabase(this.state.storage)}));
++     }
++     if(url.pathname==='/stats'){const kv=this.openKv?await this.openKv():null;if(kv)await kv.ready;return Response.json({...this.stats,...(kv?{kv:kv.stats}:{})},{headers:{'Cache-Control':'no-store'}})}
+      if(url.pathname==='/dispatch'&&this.remote){
+       const target=new URL(url.searchParams.get('target')),forwarded=new Request(target,request),user=request.headers.get('oai-authenticated-user-id');
+       const [{default:application},{householdDatabase}]=await Promise.all([import('../vendor/application.mjs'),import('./database.mjs')]);
+@@ -104,3 +118,25 @@
   }
  }
  
@@ -3146,6 +3209,14 @@ diff --git a/perde-daily/src/archive-store.mjs b/perde-daily/src/archive-store.m
 +  else if(path!=='/status'||request.method!=='GET')return new Response(null,{status:404});
 +  return Response.json(nativeCopyStatus(this.ctx.storage));
 + }
++}
++
++function maintenanceDatabase(storage){
++ function prepare(sql,params=[]){
++  const execute=()=>storage.sql.exec(sql,...params).toArray();
++  return {bind:(...values)=>prepare(sql,values),run:execute,first:()=>execute()[0]??null};
++ }
++ return {prepare,batch:statements=>storage.transactionSync(()=>statements.map(statement=>statement.run()))};
 +}
 diff --git a/perde-daily/tests/native-archive-copy.test.mjs b/perde-daily/tests/native-archive-copy.test.mjs
 new file mode 100644
@@ -3210,10 +3281,29 @@ diff --git a/perde-daily/tests/archive-store.test.mjs b/perde-daily/tests/archiv
 @@ -1,5 +1,5 @@
  import test from 'node:test';import assert from 'node:assert/strict';import {DatabaseSync} from 'node:sqlite';import {readFile} from 'node:fs/promises';
 -const source=(await readFile(new URL('../src/archive-store.mjs',import.meta.url),'utf8')).replace("import {DurableObject} from 'cloudflare:workers';",'class DurableObject {}');
-+const source=(await readFile(new URL('../src/archive-store.mjs',import.meta.url),'utf8')).replace("import {DurableObject} from 'cloudflare:workers';",'class DurableObject {}').replace("'./native-archive-copy.mjs'",JSON.stringify(new URL('../src/native-archive-copy.mjs',import.meta.url).href));
++const source=(await readFile(new URL('../src/archive-store.mjs',import.meta.url),'utf8')).replace("'./maintenance.mjs'",JSON.stringify(new URL('../src/maintenance.mjs',import.meta.url).href)).replace("import {DurableObject} from 'cloudflare:workers';",'class DurableObject {}').replace("'./native-archive-copy.mjs'",JSON.stringify(new URL('../src/native-archive-copy.mjs',import.meta.url).href));
  const {ArchiveStore}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
  function fixture(){const db=new DatabaseSync(':memory:');let markReads=0;const storage={sql:{exec(sql,...args){if(/^SELECT item_id FROM marks/i.test(sql))markReads++;const before=db.prepare('SELECT total_changes() AS n').get().n,stmt=db.prepare(sql),results=stmt.all(...args);const cursor={columnNames:stmt.columns().map(c=>c.name),toArray:()=>results,rowsRead:results.length,rowsWritten:db.prepare('SELECT total_changes() AS n').get().n-before,[Symbol.iterator]:()=>results[Symbol.iterator]()};return cursor}},transactionSync(fn){db.exec('BEGIN');try{const value=fn();db.exec('COMMIT');return value}catch(e){db.exec('ROLLBACK');throw e}}};const store=new ArchiveStore({storage},{});const call=async(path,body)=>store.fetch(new Request('https://archive.internal'+path,{method:'POST',body:JSON.stringify(body)}));return{db,store,call,reads:()=>markReads}}
  const item={id:'movie-550',title:'Türkçe ve "alıntı"',type:'movie'},row={user_id:'perde-household',kind:'watched',item_id:'movie-550',data:JSON.stringify(item),active:1,updated_at:1};
+@@ -28,3 +28,18 @@
+   assert.deepEqual(backup.hidden['movie-1000'],{id:'movie-1000',title:'Synthetic 1000'});
+  }finally{raw.close()}
+ });
++
++test('maintenance writes durable public rows without changing personal records',async()=>{
++ const f=fixture(), originalFetch=globalThis.fetch;
++ try{
++  await f.call('/seed',{table:'marks',rows:[row]});
++  f.store.env.TMDB_API_KEY='fixture';
++  globalThis.fetch=async url=>Response.json(String(url).includes('/discover/')?{results:[{id:9}]}:{id:9,title:'Fixture',name:'Fixture'});
++  const run=await f.call('/maintenance/run',{});
++  assert.equal((await run.json()).status,'ok');
++  const read=path=>f.store.fetch(new Request('https://archive.internal'+path)).then(r=>r.json());
++  assert.equal((await read('/maintenance/status')).status,'ok');
++  assert.equal((await read('/maintenance/recent'))[0].id,9);
++  assert.deepEqual(f.db.prepare('SELECT * FROM marks').get().data,row.data);
++ }finally{globalThis.fetch=originalFetch;f.db.close()}
++});
 diff --git a/perde-daily/wrangler.jsonc b/perde-daily/wrangler.jsonc
 --- a/perde-daily/wrangler.jsonc
 +++ b/perde-daily/wrangler.jsonc
