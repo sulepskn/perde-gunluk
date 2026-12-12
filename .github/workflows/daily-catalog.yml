@@ -28,15 +28,17 @@ jobs:
           FORCE_REDEPLOY: ${{ inputs.redeploy }}
         run: |
           python3 - <<'PY'
-          import json, pathlib, datetime, os
+          import hashlib, json, pathlib, datetime, os
           today=datetime.datetime.now(datetime.timezone.utc).date().isoformat()
           needed=True
+          recorded={}
           try:
               recorded=json.loads(pathlib.Path('status/latest-public-snapshot.json').read_text())
               needed=not(recorded.get('execution_origin')=='github_actions' and recorded.get('catalogue_date')==today and recorded.get('platforms',{}).get('snapshot')==today and recorded.get('imdb_count',0)>0 and recorded.get('catalogue_total',0)>0 and recorded.get('platforms',{}).get('count',0)>10000)
           except Exception:
               needed=True
-          needed=needed or os.getenv('FORCE_REDEPLOY')=='true'
+          source_hash=hashlib.sha256(pathlib.Path('.github/catalogue-update.patch').read_bytes()).hexdigest()
+          needed=needed or recorded.get('source_patch_sha256')!=source_hash or os.getenv('FORCE_REDEPLOY')=='true'
           with open(os.environ['GITHUB_OUTPUT'],'a') as f: f.write('needed='+str(needed).lower()+'\n')
           print('Daily refresh needed:',needed)
           PY
@@ -119,6 +121,13 @@ jobs:
         run: |
           mkdir -p status
           cp work/source/perde-daily/public/daily-status.json status/latest-public-snapshot.json
+          python - <<'PY'
+          import hashlib, json, pathlib
+          path=pathlib.Path('status/latest-public-snapshot.json')
+          state=json.loads(path.read_text())
+          state['source_patch_sha256']=hashlib.sha256(pathlib.Path('.github/catalogue-update.patch').read_bytes()).hexdigest()
+          path.write_text(json.dumps(state, ensure_ascii=False, indent=2)+'\n')
+          PY
           git config user.name github-actions[bot]
           git config user.email 41898282+github-actions[bot]@users.noreply.github.com
           for attempt in 1 2 3; do
