@@ -3375,3 +3375,48 @@ diff --git a/perde-daily/tests/platform-cards.test.mjs b/perde-daily/tests/platf
 + assert.match(f.el.textContent,/^Kaynakta listelenen platformlar: Amazon Prime Video[.]$/);
 + assert.doesNotMatch(f.el.textContent,/Prime Video · Abonelik/);
 +});
+
+diff --git a/perde-daily/src/maintenance.mjs b/perde-daily/src/maintenance.mjs
+--- a/perde-daily/src/maintenance.mjs
++++ b/perde-daily/src/maintenance.mjs
+@@ -27,6 +27,17 @@ export async function saveDetail(env,type,detail) {
+   ]);
+   return availability;
+ }
++async function refreshDetail(env,type,id) {
++  let detail;
++  try {
++    detail=await tmdb(env,type+'/'+id,{append_to_response:'watch/providers,external_ids'});
++  } catch(error) {
++    if(error.message==='tmdb_http_404')return false;
++    throw error;
++  }
++  await saveDetail(env,type,detail);
++  return true;
++}
+ export async function refresh(env,now=Date.now()) {
+   const started=new Date(now).toISOString();
+   try {
+@@ -36,10 +47,18 @@ export async function refresh(env,now=Date.now()) {
+     const today=new Date(now).toISOString().slice(0,10);
+     const recent=await tmdb(env,'discover/'+type,{sort_by:type==='movie'?'primary_release_date.desc':'first_air_date.desc',page,include_adult:false,[type==='movie'?'primary_release_date.lte':'first_air_date.lte']:today,'vote_count.gte':5});
+     const candidate=recent.results?.[index]||recent.results?.[0];
+-    if(candidate) await saveDetail(env,type,await tmdb(env,type+'/'+candidate.id,{append_to_response:'watch/providers,external_ids'}));
+-    const stale=await env.DB.prepare("SELECT media_type,tmdb_id FROM watch_availability WHERE region='TR' AND checked_at<? ORDER BY checked_at LIMIT 1").bind(now-86400000).first();
+-    if(stale) await saveDetail(env,stale.media_type,await tmdb(env,stale.media_type+'/'+stale.tmdb_id,{append_to_response:'watch/providers,external_ids'}));
+-    const state={status:'ok',started,finished:new Date().toISOString(),latest:candidate?type+'-'+candidate.id:null,refreshedPlatforms:stale?1:0,scope:'Recent titles and one stale platform record per run; static full catalogue remains a dated snapshot.'};
++    const latestUpdated=candidate&&await refreshDetail(env,type,candidate.id);
++    const stale=await env.DB.prepare(`SELECT media_type,tmdb_id FROM watch_availability AS availability
++      WHERE region='TR' AND checked_at<? AND NOT EXISTS (
++        SELECT 1 FROM maintenance_state WHERE id='tmdb-404:'||availability.media_type||':'||availability.tmdb_id
++        AND CAST(data AS INTEGER)>?
++      ) ORDER BY checked_at LIMIT 1`).bind(now-86400000,now).first();
++    const staleUpdated=stale&&await refreshDetail(env,stale.media_type,stale.tmdb_id);
++    if(stale&&!staleUpdated){
++      await env.DB.prepare('INSERT INTO maintenance_state VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data')
++        .bind('tmdb-404:'+stale.media_type+':'+stale.tmdb_id,String(now+86400000)).run();
++    }
++    const state={status:'ok',started,finished:new Date().toISOString(),latest:latestUpdated?type+'-'+candidate.id:null,refreshedPlatforms:Number(Boolean(staleUpdated)),skippedMissing:Number(Boolean(candidate&&!latestUpdated))+Number(Boolean(stale&&!staleUpdated)),scope:'Recent titles and one stale platform record per run; static full catalogue remains a dated snapshot.'};
+     await env.DB.prepare('INSERT INTO maintenance_state VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').bind('refresh',JSON.stringify(state)).run();
+     return state;
+   } catch(error) {
