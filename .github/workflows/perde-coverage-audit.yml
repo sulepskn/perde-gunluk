@@ -5,18 +5,28 @@ permissions:
 jobs:
   audit:
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 40
     steps:
-      - name: Inspect public provider coverage without touching Perde
-        shell: bash
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Prepare isolated source and run regression tests
         run: |
-          node --input-type=module <<'JS'
-          async function read(filter=null){
-            await new Promise(r=>setTimeout(r,1100));
-            const query='query($filter:TitleFilter){genres{shortName} popularTitles(country:TR,first:100,filter:$filter,sortBy:POPULAR,sortRandomSeed:0){totalCount edges{node{id content(country:TR,language:tr){title originalReleaseYear genres{shortName}} offers(country:TR,platform:WEB){package{technicalName}}}} pageInfo{hasNextPage endCursor}}}';
-            const r=await fetch('https://apis.justwatch.com/graphql',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query,variables:{filter}}),signal:AbortSignal.timeout(45000)});
-            const result=await r.json();console.log('RESIDUAL_PROBE',JSON.stringify({filter,status:r.status,data:result}));return result.data;
-          }
-          const d=await read();
-          if(d?.genres)await read({excludeGenres:d.genres.map(g=>g.shortName)});
-          JS
+          mkdir -p work/source
+          unzip -q perde-source.zip -d work/source
+          git apply --ignore-space-change --directory=work/source .github/catalogue-update.patch
+          cd work/source/perde-daily
+          node --test tests/*.test.mjs
+          python -m unittest discover -s tests -p 'test_daily_*.py'
+      - name: Scan public source without deploying or accessing personal data
+        run: node work/source/perde-daily/scripts/availability-source.mjs work/coverage-source.json
+      - name: Summarize complete coverage
+        run: |
+          python - <<'PY'
+          import json
+          d=json.load(open('work/coverage-source.json'))
+          print('COVERAGE_VERIFIED',json.dumps({k:d[k] for k in ['total','expected','coverage','coverage_version','pages']}))
+          assert d['total'] >= d['expected']
+          PY
