@@ -182,7 +182,7 @@ diff --git a/perde-daily/public/app.js b/perde-daily/public/app.js
   }catch{}
  }
 -async function checkedFetch(path,options){const r=await fetch(path,options);if(!r.ok){if(r.status===409){syncReady=false;throw Error('Hesap değişmiş veya uygulama güncellenmiş. Güvenli devam etmek için sayfayı yenile.')}if(r.status===401){syncReady=false;$('#signin').hidden=false;throw Error('Eşitlemek için aynı ChatGPT hesabınla giriş yap.')}throw Error('Eşitlenemedi. Bu sayfayı kapatmadan yeniden dene.')}return r.json()}
-+async function checkedFetch(path,options){const r=await fetch(path,options);if(!r.ok){if(r.status===409){syncReady=false;throw Error('Hesap değişmiş veya uygulama güncellenmiş. Güvenli devam etmek için sayfayı yenile.')}if(r.status===401){syncReady=false;$('#signin').hidden=false;throw Error('Eşitlemek için aynı ChatGPT hesabınla giriş yap.')}const error=Error('Hesap eşitlemesi tamamlanamadı.');error.status=r.status;throw error}return r.json()}
++async function checkedFetch(path,options){const r=await responseCache.fetchRead(path,options);if(!r.ok){if(r.status===409){syncReady=false;throw Error('Hesap değişmiş veya uygulama güncellenmiş. Güvenli devam etmek için sayfayı yenile.')}if(r.status===401){syncReady=false;$('#signin').hidden=false;throw Error('Eşitlemek için aynı ChatGPT hesabınla giriş yap.')}const error=Error('Hesap eşitlemesi tamamlanamadı.');error.status=r.status;throw error}return r.json()}
  // Keep only unsent operations locally; the complete archive is read from the server.
  function cache(){if(!syncUser)return false;const key='perde-account-'+syncUser.id,value=JSON.stringify({pending:pendingOps});try{localStorage.setItem(key,value)}catch{try{localStorage.removeItem('perde-filter-membership-v2');localStorage.setItem(key,value)}catch{return false}}return true}
 -let syncTimer=null;
@@ -290,6 +290,15 @@ diff --git a/perde-daily/public/app.js b/perde-daily/public/app.js
  let preferenceTimer=null,preferencesLoaded=false;
  function accountPreferences(){const data={};for(const k of ['perde-preferences','perde-platform-preferences']){try{const d=localStorage.getItem(k);if(d)data[k]=JSON.parse(d)}catch{}}return data}
  let lastSavedPreferences=null,preferencesSaving=false;
+@@ -390,7 +527,7 @@
+  async function loadHistory(){
+   const user=syncUser?.id;
+   try{
+-   const r=await fetch('/api/perde-history',{cache:'no-store'});
++   const r=await responseCache.fetchRead('/api/perde-history',{cache:'no-store'});
+    if(!r.ok)throw Error();
+    const {items}=await r.json();
+    if(syncUser?.id!==user||!Array.isArray(items))return;
 @@ -450,52 +587,71 @@
    undoButton.hidden=!lastAction?.ops.length;
   }
@@ -405,6 +414,15 @@ diff --git a/perde-daily/public/app.js b/perde-daily/public/app.js
   const catalogueNotice=document.createElement('p');
   catalogueNotice.setAttribute('role','status');
   catalogueNotice.textContent='Katalog sunucusuna ulaşılamıyor. Son doğrulanan sonuçlar gösteriliyor.';
+@@ -612,7 +768,7 @@
+   if(!panel.open)return;
+   message.textContent='Güncelleme bilgisi alınıyor…';
+   const [published,usage,feedback]=await Promise.allSettled(['/api/data-status','/api/admin/read-budget','/api/perde-feedback'].map(async path=>{
+-   const r=await fetch(path,{cache:'no-store'});
++   const r=await responseCache.fetchRead(path,{cache:'no-store'});
+    if(!r.ok)throw Error();
+    return r.json();
+   }));
 @@ -629,3 +785,36 @@
    }
   });
@@ -645,7 +663,7 @@ diff --git a/perde-daily/public/perde-app.js b/perde-daily/public/perde-app.js
   }catch{}
  }
 -let personalRevision=null;async function checkedFetch(path,options){if(path==='/api/marks'&&!options){const revisionResponse=await fetchAccountStage('/api/marks?perde_revision=1');if(!revisionResponse.ok)throw Error('Kişisel hesap kontrolü alınamadı.');const {revision:initialRevision,userId}=await revisionResponse.json();const cached=await readMarksMirror(userId);if(cached?.revision===initialRevision){personalRevision=initialRevision;return cached.data;}if(cached&&cached.revision<initialRevision){let after=null;do{const params=new URLSearchParams({perde_since:cached.revision,perde_through:initialRevision,perde_after:after||''});const response=await fetchAccountStage('/api/marks?'+params);if(!response.ok)throw Error('Arşiv değişiklikleri alınamadı.');const page=await response.json();if(page.userId!==userId||!Array.isArray(page.changes))throw Error('Arşiv değişiklikleri doğrulanamadı.');for(const [kind,id,item] of page.changes){if(!['watched','hidden','wishlist'].includes(kind))continue;if(item===null)delete cached.data[kind][id];else cached.data[kind][id]=item;}after=page.next_cursor;}while(after);const check=await fetchAccountStage('/api/marks?perde_revision=1');if(!check.ok)throw Error('Arşiv sürümü doğrulanamadı.');const final=await check.json();if(final.userId!==userId||final.revision!==initialRevision)throw Error('Arşiv eşitleme sırasında değişti.');personalRevision=initialRevision;void saveMarksMirror(userId,initialRevision,cached.data);return cached.data;}let cursor=null,combined={watched:{},hidden:{},wishlist:{},user:null},loaded=0;do{const r=await fetchAccountStage('/api/marks?perde_page='+encodeURIComponent(cursor||''));if(!r.ok)throw Error('Kişisel kayıtlar yüklenemedi: HTTP '+r.status+'. Kayıtların silinmedi; yeniden dene.');const d=await r.json();if(!d.user||!d.watched||!d.hidden||!d.wishlist)throw Error('Kişisel kayıt yanıtı geçersiz.');if(combined.user&&combined.user.id!==d.user.id)throw Error('Hesap değişti; sayfayı yenile.');combined.user=d.user;for(const k of ['watched','hidden','wishlist'])Object.assign(combined[k],d[k]);cursor=d.next_cursor;loaded=Object.keys(combined.watched).length+Object.keys(combined.hidden).length+Object.keys(combined.wishlist).length;syncMessage('Kişisel kayıtlar yükleniyor: '+loaded.toLocaleString('tr-TR'));$('#badge').textContent='Yükleniyor';}while(cursor);const check=await fetchAccountStage('/api/marks?perde_revision=1');if(!check.ok)throw Error('Kişisel hesap kontrolü alınamadı.');const final=await check.json();if(final.revision!==initialRevision||userId!==final.userId||userId&&combined.user?.id!==userId)throw Error('Kişisel kayıtlar eşitleme sırasında değişti. Yeniden dene.');personalRevision=initialRevision;if(userId)void saveMarksMirror(userId,initialRevision,combined);return combined;}const r=await fetch(path,options);if(!r.ok){if(r.status===409){syncReady=false;throw Error('Hesap değişmiş veya uygulama güncellenmiş. Güvenli devam etmek için sayfayı yenile.')}if(r.status===401){syncReady=false;$('#signin').hidden=false;throw Error('Eşitlemek için aynı ChatGPT hesabınla giriş yap.')}throw Error('Eşitlenemedi. Bu sayfayı kapatmadan yeniden dene.')}return r.json()}
-+let personalRevision=null;async function checkedFetch(path,options){if(path==='/api/marks'&&!options){const revisionResponse=await fetchAccountStage('/api/marks?perde_revision=1');if(!revisionResponse.ok)throw Error('Kişisel hesap kontrolü alınamadı.');const {revision:initialRevision,userId}=await revisionResponse.json();const cached=await readMarksMirror(userId);if(cached?.revision===initialRevision){personalRevision=initialRevision;return cached.data;}if(cached&&cached.revision<initialRevision){let after=null;do{const params=new URLSearchParams({perde_since:cached.revision,perde_through:initialRevision,perde_after:after||''});const response=await fetchAccountStage('/api/marks?'+params);if(!response.ok)throw Error('Arşiv değişiklikleri alınamadı.');const page=await response.json();if(page.userId!==userId||!Array.isArray(page.changes))throw Error('Arşiv değişiklikleri doğrulanamadı.');for(const [kind,id,item] of page.changes){if(!['watched','hidden','wishlist'].includes(kind))continue;if(item===null)delete cached.data[kind][id];else cached.data[kind][id]=item;}after=page.next_cursor;}while(after);const check=await fetchAccountStage('/api/marks?perde_revision=1');if(!check.ok)throw Error('Arşiv sürümü doğrulanamadı.');const final=await check.json();if(final.userId!==userId||final.revision!==initialRevision)throw Error('Arşiv eşitleme sırasında değişti.');personalRevision=initialRevision;void saveMarksMirror(userId,initialRevision,cached.data);return cached.data;}let cursor=null,combined={watched:{},hidden:{},wishlist:{},user:null},loaded=0;do{const r=await fetchAccountStage('/api/marks?perde_page='+encodeURIComponent(cursor||''));if(!r.ok)throw Error('Kişisel kayıtlar yüklenemedi: HTTP '+r.status+'. Kayıtların silinmedi; yeniden dene.');const d=await r.json();if(!d.user||!d.watched||!d.hidden||!d.wishlist)throw Error('Kişisel kayıt yanıtı geçersiz.');if(combined.user&&combined.user.id!==d.user.id)throw Error('Hesap değişti; sayfayı yenile.');combined.user=d.user;for(const k of ['watched','hidden','wishlist'])Object.assign(combined[k],d[k]);cursor=d.next_cursor;loaded=Object.keys(combined.watched).length+Object.keys(combined.hidden).length+Object.keys(combined.wishlist).length;syncMessage('Kişisel kayıtlar yükleniyor: '+loaded.toLocaleString('tr-TR'));$('#badge').textContent='Yükleniyor';}while(cursor);const check=await fetchAccountStage('/api/marks?perde_revision=1');if(!check.ok)throw Error('Kişisel hesap kontrolü alınamadı.');const final=await check.json();if(final.revision!==initialRevision||userId!==final.userId||userId&&combined.user?.id!==userId)throw Error('Kişisel kayıtlar eşitleme sırasında değişti. Yeniden dene.');personalRevision=initialRevision;if(userId)void saveMarksMirror(userId,initialRevision,combined);return combined;}const r=await fetch(path,options);if(!r.ok){if(r.status===409){syncReady=false;throw Error('Hesap değişmiş veya uygulama güncellenmiş. Güvenli devam etmek için sayfayı yenile.')}if(r.status===401){syncReady=false;$('#signin').hidden=false;throw Error('Eşitlemek için aynı ChatGPT hesabınla giriş yap.')}const error=Error('Hesap eşitlemesi tamamlanamadı.');error.status=r.status;throw error}return r.json()}
++let personalRevision=null;async function checkedFetch(path,options){if(path==='/api/marks'&&!options){const revisionResponse=await fetchAccountStage('/api/marks?perde_revision=1');if(!revisionResponse.ok)throw Error('Kişisel hesap kontrolü alınamadı.');const {revision:initialRevision,userId}=await revisionResponse.json();const cached=await readMarksMirror(userId);if(cached?.revision===initialRevision){personalRevision=initialRevision;return cached.data;}if(cached&&cached.revision<initialRevision){let after=null;do{const params=new URLSearchParams({perde_since:cached.revision,perde_through:initialRevision,perde_after:after||''});const response=await fetchAccountStage('/api/marks?'+params);if(!response.ok)throw Error('Arşiv değişiklikleri alınamadı.');const page=await response.json();if(page.userId!==userId||!Array.isArray(page.changes))throw Error('Arşiv değişiklikleri doğrulanamadı.');for(const [kind,id,item] of page.changes){if(!['watched','hidden','wishlist'].includes(kind))continue;if(item===null)delete cached.data[kind][id];else cached.data[kind][id]=item;}after=page.next_cursor;}while(after);const check=await fetchAccountStage('/api/marks?perde_revision=1');if(!check.ok)throw Error('Arşiv sürümü doğrulanamadı.');const final=await check.json();if(final.userId!==userId||final.revision!==initialRevision)throw Error('Arşiv eşitleme sırasında değişti.');personalRevision=initialRevision;void saveMarksMirror(userId,initialRevision,cached.data);return cached.data;}let cursor=null,combined={watched:{},hidden:{},wishlist:{},user:null},loaded=0;do{const r=await fetchAccountStage('/api/marks?perde_page='+encodeURIComponent(cursor||''));if(!r.ok)throw Error('Kişisel kayıtlar yüklenemedi: HTTP '+r.status+'. Kayıtların silinmedi; yeniden dene.');const d=await r.json();if(!d.user||!d.watched||!d.hidden||!d.wishlist)throw Error('Kişisel kayıt yanıtı geçersiz.');if(combined.user&&combined.user.id!==d.user.id)throw Error('Hesap değişti; sayfayı yenile.');combined.user=d.user;for(const k of ['watched','hidden','wishlist'])Object.assign(combined[k],d[k]);cursor=d.next_cursor;loaded=Object.keys(combined.watched).length+Object.keys(combined.hidden).length+Object.keys(combined.wishlist).length;syncMessage('Kişisel kayıtlar yükleniyor: '+loaded.toLocaleString('tr-TR'));$('#badge').textContent='Yükleniyor';}while(cursor);const check=await fetchAccountStage('/api/marks?perde_revision=1');if(!check.ok)throw Error('Kişisel hesap kontrolü alınamadı.');const final=await check.json();if(final.revision!==initialRevision||userId!==final.userId||userId&&combined.user?.id!==userId)throw Error('Kişisel kayıtlar eşitleme sırasında değişti. Yeniden dene.');personalRevision=initialRevision;if(userId)void saveMarksMirror(userId,initialRevision,combined);return combined;}const r=await responseCache.fetchRead(path,options);if(!r.ok){if(r.status===409){syncReady=false;throw Error('Hesap değişmiş veya uygulama güncellenmiş. Güvenli devam etmek için sayfayı yenile.')}if(r.status===401){syncReady=false;$('#signin').hidden=false;throw Error('Eşitlemek için aynı ChatGPT hesabınla giriş yap.')}const error=Error('Hesap eşitlemesi tamamlanamadı.');error.status=r.status;throw error}return r.json()}
  // Keep only unsent operations locally; the complete archive is read from the server.
  function cache(){if(!syncUser)return false;const key='perde-account-'+syncUser.id,value=JSON.stringify({pending:pendingOps});try{localStorage.setItem(key,value)}catch{try{localStorage.removeItem('perde-filter-membership-v2');localStorage.setItem(key,value)}catch{return false}}return true}
 -let syncTimer=null;
@@ -755,6 +773,15 @@ diff --git a/perde-daily/public/perde-app.js b/perde-daily/public/perde-app.js
  let preferenceTimer=null,preferencesLoaded=false;
  function accountPreferences(){const data={};for(const k of ['perde-preferences','perde-platform-preferences']){try{const d=localStorage.getItem(k);if(d)data[k]=JSON.parse(d)}catch{}}return data}
  let lastSavedPreferences=null,preferencesSaving=false;
+@@ -391,7 +543,7 @@
+  async function loadHistory(){
+   const user=syncUser?.id;
+   try{
+-   const r=await fetch('/api/perde-history',{cache:'no-store'});
++   const r=await responseCache.fetchRead('/api/perde-history',{cache:'no-store'});
+    if(!r.ok)throw Error();
+    const {items}=await r.json();
+    if(syncUser?.id!==user||!Array.isArray(items))return;
 @@ -451,52 +603,71 @@
    undoButton.hidden=!lastAction?.ops.length;
   }
@@ -870,6 +897,15 @@ diff --git a/perde-daily/public/perde-app.js b/perde-daily/public/perde-app.js
   const catalogueNotice=document.createElement('p');
   catalogueNotice.setAttribute('role','status');
   catalogueNotice.textContent='Katalog sunucusuna ulaşılamıyor. Son doğrulanan sonuçlar gösteriliyor.';
+@@ -613,7 +784,7 @@
+   if(!panel.open)return;
+   message.textContent='Güncelleme bilgisi alınıyor…';
+   const [published,usage,feedback]=await Promise.allSettled(['/api/data-status','/api/admin/read-budget','/api/perde-feedback'].map(async path=>{
+-   const r=await fetch(path,{cache:'no-store'});
++   const r=await responseCache.fetchRead(path,{cache:'no-store'});
+    if(!r.ok)throw Error();
+    return r.json();
+   }));
 @@ -630,10 +801,43 @@
    }
   });
@@ -974,6 +1010,184 @@ diff --git a/perde-daily/public/perde-app.js b/perde-daily/public/perde-app.js
  };
  
  const perdeCountRemaining=function remainingFromEligible(total, eligible, excluded, known = []) {
+diff --git a/perde-daily/public/platforms.js b/perde-daily/public/platforms.js
+--- a/perde-daily/public/platforms.js
++++ b/perde-daily/public/platforms.js
+@@ -14,10 +14,10 @@
+  async function loadOptions(){const status=document.querySelector('#providerStatus');try{const r=await fetch('/api/platforms');if(!r.ok)throw Error();const d=await r.json();if(Number.isFinite(d.correction_revision)&&state.correctionRevision!==d.correction_revision){state.correctionRevision=d.correction_revision;state.cache.clear();window.dispatchEvent(new Event('perde-platform-correction'))}const removed=(d.results||[]).filter(p=>/^youtube$/i.test(p.name.trim()));let changed=false;for(const p of removed)if(state.selected.delete(p.id))changed=true;state.options=(d.results||[]).filter(p=>!/^youtube$/i.test(p.name.trim()));if(changed)save();status.textContent='Yaygın platformlar üstte. Birden fazla seçebilirsin. Seçim yoksa tüm arşiv görünür.';document.querySelector('#retryProviders').hidden=true;updateChoices();if(changed)state.onChange?.()}catch{status.textContent='Platform listesi yüklenemedi. Yeniden deneyebilirsin.';document.querySelector('#retryProviders').hidden=false}}
+  function clear(notify=true){state.selected.clear();state.access='all';save();updateChoices();if(notify)state.onChange?.()}
+  function remember(id,data){if(!Array.isArray(data?.offers)||data.region!==region||!Number.isFinite(data.checked_at))return;const previous=state.cache.get(id);if(previous?.checked_at>data.checked_at){previous.cached_at=Date.now();return}state.cache.set(id,{...data,cached_at:Date.now()})}
+- function summary(data){if(!data)return 'Platform bilgisi yükleniyor…';if(data.error)return 'Platform bilgisi şu an doğrulanamadı.';if(!data.offers?.length)return 'Türkiye için güncel platform bilgisi bulunamadı.';return 'Kaynakta listeleniyor; erişim doğrulanmadı · '+data.offers.map(p=>p.name+' · '+p.types.map(t=>labels[t]||t).join(', ')).join(' / ')}
++ function summary(data,id){if(!data)return 'Platform bilgisi yükleniyor…';if(data.error)return 'Platform bilgisi şu an doğrulanamadı.';if(!data.offers?.length)return 'Türkiye için güncel platform bilgisi bulunamadı.';if(id?.startsWith('tv-'))return 'Kaynakta listelenen platformlar: '+data.offers.map(p=>p.name).join(', ')+'.';return 'Kaynakta listeleniyor; erişim doğrulanmadı · '+data.offers.map(p=>p.name+' · '+p.types.map(t=>labels[t]||t).join(', ')).join(' / ')}
+  function reportButton(container,id){const b=document.createElement('button');b.type='button';b.textContent='Platform bilgisini düzelt';b.style.cssText='font-size:12px;padding:5px 8px;margin-top:10px';b.onclick=()=>{document.querySelector('#platformCorrectionDialog')?.remove();const dialog=document.createElement('dialog');dialog.id='platformCorrectionDialog';dialog.style.cssText='max-width:500px;background:#192019;color:white;border:1px solid #647259;border-radius:12px;padding:24px';dialog.innerHTML='<h3>Türkiye platform bilgisini düzelt</h3><p>Bu düzeltme ortak arşivinize uygulanır. Günlük kaynak yenilemesi düzeltmenizi silmez.</p><label>Platform<select id="correctionProvider">'+state.options.map(p=>'<option value="'+p.id+'">'+escape(p.name)+'</option>').join('')+'</select></label><label>Not<input id="correctionNote" maxlength="500" placeholder="Örn. Türkiye hesabımda bulunmuyor"></label><button id="correctionBlock">Bu platformda yok</button> <button id="correctionRestore">Kaynak bilgisine dön</button> <button id="correctionClose">Kapat</button><p id="correctionStatus" role="status"></p>';document.body.append(dialog);dialog.querySelector('#correctionClose').onclick=()=>dialog.close();async function saveCorrection(blocked){const status=dialog.querySelector('#correctionStatus');status.textContent='Kaydediliyor…';try{const r=await fetch('/api/platform-corrections',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({itemId:id,providerId:Number(dialog.querySelector('#correctionProvider').value),blocked,note:dialog.querySelector('#correctionNote').value||'Arşiv sahibi düzeltmesi'})});if(!r.ok)throw Error();state.cache.delete(id);status.textContent='Düzeltme kaydedildi.';await detail(id,true);window.dispatchEvent(new Event('perde-platform-correction'))}catch{status.textContent='Düzeltme kaydedilemedi. Yalnız arşiv sahibi değiştirebilir.'}}dialog.querySelector('#correctionBlock').onclick=()=>saveCorrection(true);dialog.querySelector('#correctionRestore').onclick=()=>saveCorrection(false);dialog.showModal()};container.append(b)}
+ 
+- function paint(){for(const el of document.querySelectorAll('[data-platforms]')){const d=dataFor(el.dataset.platforms);const text=summary(d);if(el.textContent!==text)el.textContent=text;el.title=d?.checked_at?'Türkiye · Kaynak sorgusu: '+new Date(d.checked_at).toLocaleString('tr-TR'):''}}
++ function paint(){for(const el of document.querySelectorAll('[data-platforms]')){const d=dataFor(el.dataset.platforms);const text=summary(d,el.dataset.platforms);if(el.textContent!==text)el.textContent=text;el.title=d?.checked_at?'Türkiye · Kaynak sorgusu: '+new Date(d.checked_at).toLocaleString('tr-TR'):''}}
+  function request(ids){for(const id of ids)if(/^(movie|tv)-\d+$/.test(id)&&!dataFor(id)&&!state.pending.has(id))state.queued.add(id);if(!state.timer)state.timer=setTimeout(()=>{state.timer=null;flush()},60)}
+  async function flush(){if(state.busy||!state.queued.size)return;state.busy=true;const ids=[...state.queued].slice(0,24);ids.forEach(id=>{state.queued.delete(id);state.pending.add(id)});try{const r=await fetch('/api/platforms?items='+encodeURIComponent(ids.join(',')));if(!r.ok)throw Error();const d=await r.json();for(const id of ids){const value=d.results?.[id];if(Array.isArray(value?.offers)&&value.region===region)remember(id,value);else if(!dataFor(id))state.cache.set(id,{error:true,error_at:Date.now()})}}catch{ids.forEach(id=>state.cache.set(id,{error:true,error_at:Date.now()}))}finally{ids.forEach(id=>state.pending.delete(id));state.busy=false;paint();state.onResults?.();if(state.queued.size)flush()}}
+  const observed=new Set();
+diff --git a/perde-daily/public/response-cache.js b/perde-daily/public/response-cache.js
+--- a/perde-daily/public/response-cache.js
++++ b/perde-daily/public/response-cache.js
+@@ -3,6 +3,27 @@
+  const pending=new Map();
+  let owner='',generation=0,stored=0,verifyStale=null;
+  const jsonHeaders={'Content-Type':'application/json'};
++ function pause(ms,signal){
++  return new Promise((resolve,reject)=>{
++   if(signal?.aborted){reject(new DOMException('Canceled','AbortError'));return;}
++   const abort=()=>{clearTimeout(timer);signal?.removeEventListener('abort',abort);reject(new DOMException('Canceled','AbortError'))};
++   const timer=setTimeout(()=>{signal?.removeEventListener('abort',abort);resolve()},ms);
++   signal?.addEventListener('abort',abort,{once:true});
++  });
++ }
++ async function fetchRead(url,options={}){
++  const safe=String(url).startsWith('/api/')&&(!options.method||options.method==='GET');
++  for(let attempt=0;;attempt++){
++   try{
++    const response=await fetch(url,options);
++    if(!safe||attempt>=2||![502,503,504].includes(response.status))return response;
++    await response.body?.cancel();
++   }catch(error){
++    if(!safe||attempt>=2||options.signal?.aborted||error.name!=='TypeError')throw error;
++   }
++   await pause(350*(attempt+1),options.signal);
++  }
++ }
+  function clear(){entries.clear();pending.clear();stored=0;generation++}
+  function setOwner(id){if(owner!==id){clear();owner=id||''}}
+  function catalogKey(url){
+@@ -26,7 +47,7 @@
+   }
+  }
+  async function network(url,options,key,version){
+-  const response=await fetch(url,options);
++  const response=await fetchRead(url,options);
+   if(url.startsWith('/api/')&&!(response.headers.get('Content-Type')||'').includes('application/json')){
+    const signin=response.status===401||response.status===403||Boolean(response.redirected&&/signin|login/.test(response.url));
+    return Response.json({error:signin?'signin_required':response.status===429?'rate_limited':'server_unavailable'},{status:signin?401:response.status===429?429:502});
+@@ -72,5 +93,5 @@
+    throw error;
+   }
+  }
+- root.PerdeResponseCache={read,clear,setOwner,setStaleValidator:fn=>{verifyStale=fn}};
++ root.PerdeResponseCache={read,fetchRead,clear,setOwner,setStaleValidator:fn=>{verifyStale=fn}};
+ })(window);
+diff --git a/perde-daily/scripts/availability-coverage.mjs b/perde-daily/scripts/availability-coverage.mjs
+new file mode 100644
+--- /dev/null
++++ b/perde-daily/scripts/availability-coverage.mjs
+@@ -0,0 +1,56 @@
++// Recover titles excluded by every release-year range, including year=0.
++// Complement partitions retain records with absent genre/country metadata.
++export async function recoverUndated({read, collect, genres, countries, cap = 1800}) {
++  const undated = new Map();
++  const remember = data => {
++    collect(data);
++    const ids = new Set();
++    for (const {node} of data.edges) {
++      if (!(Number(node.content.originalReleaseYear) > 0)) {
++        undated.set(node.id, node);
++        ids.add(node.id);
++      }
++    }
++    return ids;
++  };
++  const union = (a, b) => { for (const id of b) a.add(id); };
++  async function walk(filter, level = 0) {
++    let data = await read(null, filter);
++    const dated = await read(null, {...filter, releaseYear: {min: 1, max: 9999}});
++    const wanted = data.totalCount - dated.totalCount;
++    if (wanted < 0) throw Error('Availability counts changed during undated audit');
++    const found = remember(data);
++    if (found.size >= wanted) return found;
++    if (data.totalCount < cap) {
++      const cursors = new Set();
++      while (data.pageInfo.hasNextPage) {
++        const cursor = data.pageInfo.endCursor;
++        if (!cursor || cursors.has(cursor)) throw Error('Undated availability cursor did not advance');
++        cursors.add(cursor);
++        data = await read(cursor, filter);
++        if (!data.edges.length) throw Error('Undated availability window truncated');
++        union(found, remember(data));
++      }
++    } else if (level < 2) {
++      const keys = level === 0 ? ['genres', 'excludeGenres', genres] :
++        ['productionCountries', 'excludeProductionCountries', countries];
++      const [include, exclude, values] = keys;
++      // Missing metadata must be an explicit part of the partition.
++      union(found, await walk({...filter, [exclude]: values}, level + 1));
++      const previous = [];
++      for (const value of values) {
++        if (found.size >= wanted) break;
++        union(found, await walk({...filter, [include]: [value], [exclude]: [...previous]}, level + 1));
++        previous.push(value);
++      }
++    } else {
++      // Never describe a capped partial scan as complete.
++      throw Error('Undated availability partition exceeds source pagination cap');
++    }
++    if (found.size < wanted) throw Error(`Undated availability incomplete: ${found.size}/${wanted}`);
++    return found;
++  }
++  for (const kind of ['MOVIE', 'SHOW']) await walk({objectTypes: [kind]});
++  return {undated_titles: undated.size,
++    undated_with_offers: [...undated.values()].filter(node => node.offers.length).length};
++}
+diff --git a/perde-daily/scripts/availability-source.mjs b/perde-daily/scripts/availability-source.mjs
+--- a/perde-daily/scripts/availability-source.mjs
++++ b/perde-daily/scripts/availability-source.mjs
+@@ -1,6 +1,7 @@
+ import fs from 'node:fs/promises';
+ import path from 'node:path';
+ import {createHash} from 'node:crypto';
++import {recoverUndated} from './availability-coverage.mjs';
+ 
+ const query = `query Availability($after: String, $filter: TitleFilter) {
+   genres { shortName }
+@@ -98,14 +99,23 @@
+     data = await read(after, filter);
+     if (!data.edges.length) throw Error('Availability source truncated a dated window');
+   } while (true);
+-  if (found.size < wanted * 0.99) throw Error('Availability source window incomplete');
++  if (found.size < wanted) {
++    // Offset pages can shift as popularity changes. Reconcile smaller disjoint
++    // year windows instead of silently accepting one percent of missing titles.
++    if (lo === hi) throw Error(`Availability source window incomplete: ${found.size}/${wanted}`);
++    const mid = Math.floor((lo + hi) / 2);
++    await window(kind, lo, mid, genre);
++    await window(kind, mid + 1, hi, genre);
++  }
+ }
+-await window('MOVIE', 0, 2100);
+-await window('SHOW', 0, 2100);
+-if (titles.size < expected * 0.99) throw Error('Availability source below expected coverage');
++await window('MOVIE', 1, 9999);
++await window('SHOW', 1, 9999);
++const countries = [...new Set([...titles.values()].flatMap(node => node.content.productionCountries || []))].sort();
++const coverage = await recoverUndated({read, collect, genres, countries});
++if (titles.size < expected) throw Error(`Availability source below expected coverage: ${titles.size}/${expected}`);
+ const output = process.argv[2];
+ if (!output) throw Error('Output path required');
+ await fs.mkdir(path.dirname(output), {recursive: true});
+-await fs.writeFile(output, JSON.stringify({region: 'TR', checked_at: Date.now(), expected,
++await fs.writeFile(output, JSON.stringify({region: 'TR', coverage_version: 2, coverage, checked_at: Date.now(), expected,
+   total: titles.size, pages, titles: [...titles.values()]}));
+ console.log(JSON.stringify({availability_source_complete: true, titles: titles.size, pages}));
+diff --git a/perde-daily/scripts/availability_source.py b/perde-daily/scripts/availability_source.py
+--- a/perde-daily/scripts/availability_source.py
++++ b/perde-daily/scripts/availability_source.py
+@@ -28,7 +28,9 @@
+     candidates = [previous]
+     today = dt.datetime.now(dt.timezone.utc).date()
+     for source in candidates:
+-        if not source or source.get('region') != 'TR' or source.get('total', 0) < 10000:
++        if (not source or source.get('region') != 'TR' or source.get('total', 0) < 10000
++                or source.get('coverage_version', 0) < 2
++                or source.get('total', 0) < source.get('expected', 0)):
+             continue
+         checked = dt.datetime.fromtimestamp(source['checked_at'] / 1000, dt.timezone.utc)
+         if checked.date() == today and 0 <= time.time() * 1000 - source['checked_at'] < 24 * 3600000:
 diff --git a/perde-daily/scripts/chronology_index.py b/perde-daily/scripts/chronology_index.py
 new file mode 100644
 --- /dev/null
@@ -1190,6 +1404,102 @@ diff --git a/perde-daily/scripts/daily_platforms.py b/perde-daily/scripts/daily_
      write_supplemental_search(args.catalogue,[{'item_id':item,'detail':r['detail']} for item,r in records.items() if r.get('detail') and (r['detail'].get('source_only') or int(item.split('-')[1])>=64_000_000)])
      manifest=build(records,args.output,dt.datetime.now(dt.timezone.utc).date().isoformat(),previous,stats,new_ids,started,args.catalogue.parent/'imdb')
      if source['titles']:(args.output/'direct-availability.json.gz').write_bytes(gzip.compress(json.dumps(source,ensure_ascii=False).encode('utf-8')))
+diff --git a/perde-daily/src/archive-store.mjs b/perde-daily/src/archive-store.mjs
+--- a/perde-daily/src/archive-store.mjs
++++ b/perde-daily/src/archive-store.mjs
+@@ -1,4 +1,6 @@
+ import {DurableObject} from 'cloudflare:workers';
++import {copyFromLiveArchive,nativeCopyStatus} from './native-archive-copy.mjs';
++import {refresh} from './maintenance.mjs';
+ const SCHEMA=[
+  "CREATE TABLE IF NOT EXISTS marks(user_id TEXT NOT NULL,kind TEXT NOT NULL,item_id TEXT NOT NULL,data TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1,updated_at INTEGER NOT NULL,PRIMARY KEY(user_id,kind,item_id)) WITHOUT ROWID",
+  'CREATE INDEX IF NOT EXISTS marks_user_active_item ON marks(user_id,active,item_id,kind)',
+@@ -18,13 +20,14 @@
+ ];
+ const IMPORT={marks:['user_id','kind','item_id','data','active','updated_at'],personal_ratings:['user_id','item_id','rating','data','updated_at'],user_preferences:['user_id','data','updated_at'],platform_corrections:['item_id','provider_id','blocked','note','updated_at']};
+ export class ArchiveStore extends DurableObject{
+- constructor(ctx,env){super(ctx,env);this.state=ctx;this.env=env;this.memo=new Map();this.memoBytes=0;this.stats={storage:env.PERDE_STORE||'durable',queries:0,cacheHits:0,rowsRead:0,rowsWritten:0,maxRowsRead:0};this.remote=env.PERDE_STORE==='d1'?env.PERSONAL_DB:null;
++ constructor(ctx,env){super(ctx,env);this.state=ctx;this.env=env;this.memo=new Map();this.memoBytes=0;this.memoLimit=1024*1024;this.stats={storage:env.PERDE_STORE||'durable',queries:0,cacheHits:0,rowsRead:0,rowsWritten:0,maxRowsRead:0};this.remote=env.PERDE_STORE==='d1'?env.PERSONAL_DB:null;
+   if(env.PERDE_STORE==='kv'){
+-   const pending=import('./kv-sql.mjs').then(m=>m.kvDatabase(env.ARCHIVE_KV,()=>{this.memo.clear();this.memoBytes=0},ctx.storage));this.kvPending=pending;
+-   const statement=(sql,params=[])=>({sql,params,bind(...values){return statement(sql,values)},async all(){return(await pending).prepare(sql).bind(...params).all()},async run(){return this.all()},async first(column){const row=(await this.all()).results[0];return row?(column?row[column]:row):null},async raw(options){const d=await this.all(),rows=d.results.map(r=>d.columns.map(k=>r[k]));return options?.columnNames?[d.columns,...rows]:rows}});
+-   this.remote={prepare:sql=>statement(sql),async batch(statements){return(await pending).batch(statements)},async exec(sql){return(await pending).prepare(sql).all()}};
++   const pending=()=>this.kvPending??=import('./kv-sql.mjs').then(m=>m.kvDatabase(env.ARCHIVE_KV,()=>{this.memo.clear();this.memoBytes=0},ctx.storage,Boolean(env.NATIVE_ARCHIVE)));this.openKv=pending;
++   const statement=(sql,params=[])=>({sql,params,bind(...values){return statement(sql,values)},async all(){return(await pending()).prepare(sql).bind(...params).all()},async run(){return this.all()},async first(column){const row=(await this.all()).results[0];return row?(column?row[column]:row):null},async raw(options){const d=await this.all(),rows=d.results.map(r=>d.columns.map(k=>r[k]));return options?.columnNames?[d.columns,...rows]:rows}});
++   this.remote={prepare:sql=>statement(sql),async batch(statements){return(await pending()).batch(statements)},async exec(sql){return(await pending()).prepare(sql).all()}};
+   }
+-  if(!this.remote)for(const sql of SCHEMA)ctx.storage.sql.exec(sql)
++  if(!this.remote)for(const sql of SCHEMA)ctx.storage.sql.exec(sql);
++  else if(env.PERDE_STORE==='kv')for(const sql of SCHEMA)if(/\b(catalog|watch_availability|perde_metadata|maintenance_state)\b/.test(sql))ctx.storage.sql.exec(sql);
+  }
+  execute(sql,params=[]){
+    if(this.remote){
+@@ -68,12 +71,23 @@
+  }
+  invalidate(statements){
+    const changed=['marks','personal_ratings','user_preferences','platform_corrections','watch_availability','perde_metadata'].filter(table=>statements.some(s=>new RegExp('\\b'+table+'\\b','i').test(s.sql)&&!/^\s*(SELECT|EXPLAIN|PRAGMA)/i.test(s.sql)));
+-   for(const [key,value] of this.memo)if(changed.some(table=>value.tables.includes(table))){this.memoBytes-=value.body.length;this.memo.delete(key)}
++   for(const [key,value] of this.memo)if(changed.some(table=>value.tables.includes(table))){this.memoBytes-=value.weight;this.memo.delete(key)}
+  }
+  async fetch(request){
+    const url=new URL(request.url);
+    try{
+-     if(url.pathname==='/stats'){const kv=this.kvPending?await this.kvPending:null;if(kv)await kv.ready;return Response.json({...this.stats,...(kv?{kv:kv.stats}:{})},{headers:{'Cache-Control':'no-store'}})}
++     if(url.pathname==='/maintenance/recent'&&request.method==='GET'){
++       const rows=this.state.storage.sql.exec('SELECT snapshot FROM catalog WHERE adult=0 ORDER BY detail_at DESC LIMIT 100').toArray();
++       return Response.json(rows.map(row=>JSON.parse(row.snapshot)));
++     }
++     if(url.pathname==='/maintenance/status'&&request.method==='GET'){
++       const row=this.state.storage.sql.exec("SELECT data FROM maintenance_state WHERE id='refresh'").toArray()[0];
++       return Response.json(row?JSON.parse(row.data):null);
++     }
++     if(url.pathname==='/maintenance/run'&&request.method==='POST'){
++       return Response.json(await refresh({...this.env,DB:maintenanceDatabase(this.state.storage)}));
++     }
++     if(url.pathname==='/stats'){const kv=this.openKv?await this.openKv():null;if(kv)await kv.ready;return Response.json({...this.stats,...(kv?{kv:kv.stats}:{})},{headers:{'Cache-Control':'no-store'}})}
+      if(url.pathname==='/dispatch'&&this.remote){
+       const target=new URL(url.searchParams.get('target')),forwarded=new Request(target,request),user=request.headers.get('oai-authenticated-user-id');
+       const [{default:application},{householdDatabase}]=await Promise.all([import('../vendor/application.mjs'),import('./database.mjs')]);
+@@ -98,9 +112,38 @@
+      if(cached&&Date.now()-cached.at<cached.ttl){this.stats.cacheHits++;return new Response(cached.body,{headers:{'Content-Type':'application/json'}})}
+      const result=await this.execute(body.sql,body.params),encoded=JSON.stringify(result);
+      if(!read&&privateQuery)this.invalidate([{sql:body.sql}]);
+-     if(read&&privateQuery&&encoded.length<1500000){const previous=this.memo.get(key);if(previous)this.memoBytes-=previous.body.length;this.memo.delete(key);this.memo.set(key,{at:Date.now(),body:encoded,tables:['marks','personal_ratings','user_preferences','platform_corrections','watch_availability','perde_metadata'].filter(t=>new RegExp('\\b'+t+'\\b','i').test(body.sql)),ttl:/\b(JOIN|catalog|perde_metadata|imdb_ratings|watch_availability)\b/i.test(body.sql)?300000:21600000});this.memoBytes+=encoded.length;while(this.memo.size>512||this.memoBytes>12_000_000){const oldest=this.memo.keys().next().value;this.memoBytes-=this.memo.get(oldest).body.length;this.memo.delete(oldest)}}
++     const weight=encoded.length*2;
++     if(read&&privateQuery&&weight<=this.memoLimit){
++       const previous=this.memo.get(key);if(previous)this.memoBytes-=previous.weight;
++       this.memo.delete(key);
++       this.memo.set(key,{at:Date.now(),body:encoded,weight,tables:['marks','personal_ratings','user_preferences','platform_corrections','watch_availability','perde_metadata'].filter(t=>new RegExp('\\b'+t+'\\b','i').test(body.sql)),ttl:/\b(JOIN|catalog|perde_metadata|imdb_ratings|watch_availability)\b/i.test(body.sql)?300000:21600000});
++       this.memoBytes+=weight;
++       while(this.memo.size>64||this.memoBytes>this.memoLimit){const oldest=this.memo.keys().next().value;this.memoBytes-=this.memo.get(oldest).weight;this.memo.delete(oldest)}
++     }
+      return new Response(encoded,{headers:{'Content-Type':'application/json'}});
+    }catch(e){return Response.json({error:String(e.message).slice(0,300)},{status:500})}
+  }
+ }
+ 
++
++export class NativeArchiveStage extends DurableObject {
++ constructor(ctx,env){
++  super(ctx,env);this.ctx=ctx;this.env=env;
++  for(const schema of SCHEMA)ctx.storage.sql.exec(schema);
++  ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS perde_native_copy(id INTEGER PRIMARY KEY,table_index INTEGER NOT NULL,cursor TEXT NOT NULL,copied INTEGER NOT NULL,day TEXT NOT NULL,pages INTEGER NOT NULL,last_copy TEXT NOT NULL)");
++ }
++ async fetch(request){
++  const path=new URL(request.url).pathname;
++  if(path==='/copy'&&request.method==='POST')await copyFromLiveArchive(this.ctx.storage,this.env);
++  else if(path!=='/status'||request.method!=='GET')return new Response(null,{status:404});
++  return Response.json(nativeCopyStatus(this.ctx.storage));
++ }
++}
++
++function maintenanceDatabase(storage){
++ function prepare(sql,params=[]){
++  const execute=()=>storage.sql.exec(sql,...params).toArray();
++  return {bind:(...values)=>prepare(sql,values),run:execute,first:()=>execute()[0]??null};
++ }
++ return {prepare,batch:statements=>storage.transactionSync(()=>statements.map(statement=>statement.run()))};
++}
 diff --git a/perde-daily/src/chronology-index.mjs b/perde-daily/src/chronology-index.mjs
 new file mode 100644
 --- /dev/null
@@ -1314,10 +1624,67 @@ diff --git a/perde-daily/src/durable-journal.mjs b/perde-daily/src/durable-journ
 - return{get,getWithMetadata:(...args)=>kv.getWithMetadata(...args),put,list,delete:remove,stats};
 + return{get,getWithMetadata:(...args)=>kv.getWithMetadata(...args),put,list,replayWindow,delete:remove,stats};
  }
+diff --git a/perde-daily/src/kv-sql.mjs b/perde-daily/src/kv-sql.mjs
+--- a/perde-daily/src/kv-sql.mjs
++++ b/perde-daily/src/kv-sql.mjs
+@@ -2,7 +2,7 @@
+ import wasm from '../vendor/sqlite-runtime.wasm';
+ import {memoryDatabase} from './memory-sql.mjs';
+ import {durableJournalNamespace} from './durable-journal.mjs';
+-export function kvDatabase(namespace,onReplay,storage){
+- const journal=durableJournalNamespace(namespace,storage),db=memoryDatabase(journal,initSQL,wasm,onReplay);
++export function kvDatabase(namespace,onReplay,storage,preserveJournal=false){
++ const journal=durableJournalNamespace(namespace,storage),db=memoryDatabase(preserveJournal?{...journal,delete:undefined}:journal,initSQL,wasm,onReplay);
+  Object.assign(db.stats,{journalBackend:'durable_sql',journalSql:journal.stats});return db;
+ }
+diff --git a/perde-daily/src/maintenance.mjs b/perde-daily/src/maintenance.mjs
+--- a/perde-daily/src/maintenance.mjs
++++ b/perde-daily/src/maintenance.mjs
+@@ -27,6 +27,17 @@
+   ]);
+   return availability;
+ }
++async function refreshDetail(env,type,id) {
++  let detail;
++  try {
++    detail=await tmdb(env,type+'/'+id,{append_to_response:'watch/providers,external_ids'});
++  } catch(error) {
++    if(error.message==='tmdb_http_404')return false;
++    throw error;
++  }
++  await saveDetail(env,type,detail);
++  return true;
++}
+ export async function refresh(env,now=Date.now()) {
+   const started=new Date(now).toISOString();
+   try {
+@@ -36,10 +47,18 @@
+     const today=new Date(now).toISOString().slice(0,10);
+     const recent=await tmdb(env,'discover/'+type,{sort_by:type==='movie'?'primary_release_date.desc':'first_air_date.desc',page,include_adult:false,[type==='movie'?'primary_release_date.lte':'first_air_date.lte']:today,'vote_count.gte':5});
+     const candidate=recent.results?.[index]||recent.results?.[0];
+-    if(candidate) await saveDetail(env,type,await tmdb(env,type+'/'+candidate.id,{append_to_response:'watch/providers,external_ids'}));
+-    const stale=await env.DB.prepare("SELECT media_type,tmdb_id FROM watch_availability WHERE region='TR' AND checked_at<? ORDER BY checked_at LIMIT 1").bind(now-86400000).first();
+-    if(stale) await saveDetail(env,stale.media_type,await tmdb(env,stale.media_type+'/'+stale.tmdb_id,{append_to_response:'watch/providers,external_ids'}));
+-    const state={status:'ok',started,finished:new Date().toISOString(),latest:candidate?type+'-'+candidate.id:null,refreshedPlatforms:stale?1:0,scope:'Recent titles and one stale platform record per run; static full catalogue remains a dated snapshot.'};
++    const latestUpdated=candidate&&await refreshDetail(env,type,candidate.id);
++    const stale=await env.DB.prepare(`SELECT media_type,tmdb_id FROM watch_availability AS availability
++      WHERE region='TR' AND checked_at<? AND NOT EXISTS (
++        SELECT 1 FROM maintenance_state WHERE id='tmdb-404:'||availability.media_type||':'||availability.tmdb_id
++        AND CAST(data AS INTEGER)>?
++      ) ORDER BY checked_at LIMIT 1`).bind(now-86400000,now).first();
++    const staleUpdated=stale&&await refreshDetail(env,stale.media_type,stale.tmdb_id);
++    if(stale&&!staleUpdated){
++      await env.DB.prepare('INSERT INTO maintenance_state VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data')
++        .bind('tmdb-404:'+stale.media_type+':'+stale.tmdb_id,String(now+86400000)).run();
++    }
++    const state={status:'ok',started,finished:new Date().toISOString(),latest:latestUpdated?type+'-'+candidate.id:null,refreshedPlatforms:Number(Boolean(staleUpdated)),skippedMissing:Number(Boolean(candidate&&!latestUpdated))+Number(Boolean(stale&&!staleUpdated)),scope:'Recent titles and one stale platform record per run; static full catalogue remains a dated snapshot.'};
+     await env.DB.prepare('INSERT INTO maintenance_state VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').bind('refresh',JSON.stringify(state)).run();
+     return state;
+   } catch(error) {
 diff --git a/perde-daily/src/memory-sql.mjs b/perde-daily/src/memory-sql.mjs
 --- a/perde-daily/src/memory-sql.mjs
 +++ b/perde-daily/src/memory-sql.mjs
-@@ -2,25 +2,72 @@
+@@ -2,25 +2,75 @@
  const privateWrite=sql=>/^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql)&&/\b(marks|personal_ratings|user_preferences|platform_corrections|account_bootstrap)\b/i.test(sql);
  export function memoryDatabase(namespace,initSQL,wasm,onReplay=()=>{}){
   const stream=bytes=>new ReadableStream({start(controller){controller.enqueue(bytes);controller.close()}});
@@ -1327,6 +1694,10 @@ diff --git a/perde-daily/src/memory-sql.mjs b/perde-daily/src/memory-sql.mjs
   async function openSnapshot(){
 -  const entry=namespace.getWithMetadata?await namespace.getWithMetadata('archive.sqlite.b64gz',{type:'text',cacheTtl:30}):{value:await namespace.get('archive.sqlite.b64gz')},encoded=entry.value;if(!encoded)throw Error('Özel arşiv dosyası bulunamadı.');lastSave=entry.metadata?.checkpointAt||0;stats.loadedRevision=entry.metadata?.revision||'initial';
 -  const bytes=await new Response(stream(Buffer.from(encoded,'base64')).pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
++  // Instantiate the runtime before retaining the large decompressed archive.
++  // Loading both at once otherwise creates an avoidable cold-start memory peak.
+   const SQL=await initSQL({instantiateWasm(imports,receive){const instance=new WebAssembly.Instance(wasm,imports);receive(instance);return instance.exports}});
+-  return new SQL.Database(new Uint8Array(bytes));
 +  const resizable=typeof ArrayBuffer.prototype.resize==='function';
 +  const entry=namespace.getWithMetadata?await namespace.getWithMetadata('archive.sqlite.b64gz',{type:resizable?'stream':'text',cacheTtl:30}):{value:await namespace.get('archive.sqlite.b64gz')};
 +  if(!entry.value)throw Error('Özel arşiv dosyası bulunamadı.');
@@ -1369,8 +1740,7 @@ diff --git a/perde-daily/src/memory-sql.mjs b/perde-daily/src/memory-sql.mjs
 +  }finally{await reader.cancel();reader.releaseLock();}
 +  if(buffer.byteLength!==offset)buffer.resize(offset);
 +  const bytes=new Uint8Array(buffer);
-   const SQL=await initSQL({instantiateWasm(imports,receive){const instance=new WebAssembly.Instance(wasm,imports);receive(instance);return instance.exports}});
--  return new SQL.Database(new Uint8Array(bytes));
++  stats.snapshotBytes=offset;
 +  // Transfer the decompressed image to MEMFS instead of copying the full archive.
 +  return new SQL.Database(bytes,true);
   }
@@ -1398,7 +1768,7 @@ diff --git a/perde-daily/src/memory-sql.mjs b/perde-daily/src/memory-sql.mjs
      const op=JSON.parse(text);
      if(!Array.isArray(op.statements)||op.statements.some(s=>!privateWrite(s.sql)))throw Error('Invalid private operation journal');
      db.run('BEGIN');
-@@ -31,25 +78,28 @@
+@@ -31,25 +81,28 @@
       stats.journalReplayed++;
      }catch(e){db.run('ROLLBACK');throw e}
     }
@@ -1431,6 +1801,60 @@ diff --git a/perde-daily/src/memory-sql.mjs b/perde-daily/src/memory-sql.mjs
   function prepare(sql,params=[]){return{sql,params,bind(...values){return prepare(sql,values)},async all(){if(!/^\s*(SELECT|EXPLAIN|PRAGMA)/i.test(sql))return(await mutate([{sql,params}]))[0];await ready;await queue.catch(()=>{});await reconcile();return run(sql,params)},async run(){return this.all()},async first(column){const row=(await this.all()).results[0];return row?(column?row[column]:row):null},async raw(options){const r=await this.all(),rows=r.results.map(x=>r.columns.map(k=>x[k]));return options?.columnNames?[r.columns,...rows]:rows}}}
   return{prepare,batch:mutate,ready,stats};
  }
+diff --git a/perde-daily/src/native-archive-copy.mjs b/perde-daily/src/native-archive-copy.mjs
+new file mode 100644
+--- /dev/null
++++ b/perde-daily/src/native-archive-copy.mjs
+@@ -0,0 +1,49 @@
++import {archiveStub,durableDatabase} from './store-adapter.mjs';
++
++const tables = [
++ ['marks','user_id,kind,item_id','data,active,updated_at'],
++ ['personal_ratings','user_id,item_id','rating,data,updated_at'],
++ ['user_preferences','user_id','data,updated_at'],
++ ['account_bootstrap','user_id','initialized_at'],
++ ['platform_corrections','item_id,provider_id','blocked,note,updated_at']
++];
++// A marks row updates at most three SQLite rows including its indexes.
++// 200 rows per tick leaves over 40,000 daily writes for the existing archive.
++const pageSize = 200;
++export function nativeMigrationStub(env) {
++ return env.NATIVE_ARCHIVE.get(env.NATIVE_ARCHIVE.idFromName('household-native-v1'));
++}
++
++export async function copyNativeArchivePage(storage,source,now=Date.now()) {
++ const sql=storage.sql;
++ const day=new Date(now).toISOString().slice(0,10);
++ const current=sql.exec("SELECT * FROM perde_native_copy WHERE id=1").toArray()[0];
++ const state=current||{table_index:0,cursor:'null',copied:0,day:'',pages:0};
++ if(state.table_index>=tables.length||(state.day===day&&state.pages>=96))return;
++ const [table,keySpec,valueSpec]=tables[state.table_index];
++ const keys=keySpec.split(',');
++ const columns=[...keys,...valueSpec.split(',')];
++ const cursor=JSON.parse(state.cursor);
++ const where=cursor?' WHERE ('+keys.join(',')+') > ('+keys.map(()=>'?').join(',')+')':'';
++ const statement=source.prepare('SELECT '+columns.join(',')+' FROM '+table+where+' ORDER BY '+keys.join(',')+' LIMIT ?');
++ const {results:rows}=await statement.bind(...(cursor||[]),pageSize).all();
++ storage.transactionSync(()=>{
++  const latest=sql.exec("SELECT * FROM perde_native_copy WHERE id=1").toArray()[0];
++  if(JSON.stringify(latest)!==JSON.stringify(current))return;
++  const statement='INSERT INTO '+table+'('+columns.join(',')+') VALUES('+columns.map(()=>'?').join(',')+') ON CONFLICT DO NOTHING';
++  for(const row of rows)sql.exec(statement,...columns.map(column=>row[column]));
++  const finished=rows.length<pageSize;
++  const next=finished?null:keys.map(key=>rows.at(-1)[key]);
++  sql.exec("INSERT INTO perde_native_copy VALUES(1,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET table_index=excluded.table_index,cursor=excluded.cursor,copied=excluded.copied,day=excluded.day,pages=excluded.pages,last_copy=excluded.last_copy",
++   state.table_index+Number(finished),JSON.stringify(next),state.copied+rows.length,day,(state.day===day?state.pages:0)+1,new Date(now).toISOString());
++ });
++}
++
++export function nativeCopyStatus(storage) {
++ const row=storage.sql.exec("SELECT table_index,copied,day,pages,last_copy FROM perde_native_copy WHERE id=1").toArray()[0];
++ return row?{...row,stage:row.table_index===tables.length?'baseline_copied':'copying'}:{stage:'waiting',copied:0};
++}
++
++export function copyFromLiveArchive(storage,env) {
++ return copyNativeArchivePage(storage,durableDatabase(archiveStub(env)));
++}
 diff --git a/perde-daily/src/runtime.mjs b/perde-daily/src/runtime.mjs
 --- a/perde-daily/src/runtime.mjs
 +++ b/perde-daily/src/runtime.mjs
@@ -2165,7 +2589,7 @@ diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
  const redirect=location=>new Response(null,{status:303,headers:{Location:location,'Cache-Control':'no-store'}});
  const ownerId='perde-owner';
 -const UI_BUILD='2026-12-02-metadata-audit-v5';
-+const UI_BUILD='2026-12-04-journal-quota-v38';
++const UI_BUILD='2026-12-24-coverage-read-retry-v39';
  async function backup(env,account) {
    if(['durable','d1','kv'].includes(env.PERDE_STORE)&&env.ARCHIVE_STORE)return archiveStub(env).fetch('https://archive.internal/backup?user='+encodeURIComponent(account.id));
    const [marks,ratings,preferences]=await Promise.all([
@@ -2280,6 +2704,101 @@ diff --git a/perde-daily/src/worker.mjs b/perde-daily/src/worker.mjs
  };
  
  
+diff --git a/perde-daily/tests/archive-store.test.mjs b/perde-daily/tests/archive-store.test.mjs
+--- a/perde-daily/tests/archive-store.test.mjs
++++ b/perde-daily/tests/archive-store.test.mjs
+@@ -1,8 +1,25 @@
+ import test from 'node:test';import assert from 'node:assert/strict';import {DatabaseSync} from 'node:sqlite';import {readFile} from 'node:fs/promises';
+-const source=(await readFile(new URL('../src/archive-store.mjs',import.meta.url),'utf8')).replace("import {DurableObject} from 'cloudflare:workers';",'class DurableObject {}');
++const source=(await readFile(new URL('../src/archive-store.mjs',import.meta.url),'utf8')).replace("'./maintenance.mjs'",JSON.stringify(new URL('../src/maintenance.mjs',import.meta.url).href)).replace("import {DurableObject} from 'cloudflare:workers';",'class DurableObject {}').replace("'./native-archive-copy.mjs'",JSON.stringify(new URL('../src/native-archive-copy.mjs',import.meta.url).href));
+ const {ArchiveStore}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
+ function fixture(){const db=new DatabaseSync(':memory:');let markReads=0;const storage={sql:{exec(sql,...args){if(/^SELECT item_id FROM marks/i.test(sql))markReads++;const before=db.prepare('SELECT total_changes() AS n').get().n,stmt=db.prepare(sql),results=stmt.all(...args);const cursor={columnNames:stmt.columns().map(c=>c.name),toArray:()=>results,rowsRead:results.length,rowsWritten:db.prepare('SELECT total_changes() AS n').get().n-before,[Symbol.iterator]:()=>results[Symbol.iterator]()};return cursor}},transactionSync(fn){db.exec('BEGIN');try{const value=fn();db.exec('COMMIT');return value}catch(e){db.exec('ROLLBACK');throw e}}};const store=new ArchiveStore({storage},{});const call=async(path,body)=>store.fetch(new Request('https://archive.internal'+path,{method:'POST',body:JSON.stringify(body)}));return{db,store,call,reads:()=>markReads}}
+ const item={id:'movie-550',title:'Türkçe ve "alıntı"',type:'movie'},row={user_id:'perde-household',kind:'watched',item_id:'movie-550',data:JSON.stringify(item),active:1,updated_at:1};
++
++test('large private reads stay within the memory cache budget and invalidate exactly',async()=>{
++ const f=fixture();
++ try{
++  await f.call('/seed',{table:'marks',rows:[row]});
++  for(let i=0;i<12;i++){
++   const response=await f.call('/query',{sql:'SELECT data,? AS payload FROM marks WHERE item_id=?',params:['Türkçe '.repeat(12000)+i,row.item_id]});
++   assert.equal(response.status,200);await response.arrayBuffer();
++   assert.ok(f.store.memoBytes<=1024*1024);
++  }
++  assert.ok(f.store.memo.size>0&&f.store.memo.size<12);
++  assert.equal(f.store.memoBytes,[...f.store.memo.values()].reduce((sum,x)=>sum+x.weight,0));
++  await f.call('/query',{sql:'UPDATE marks SET active=0 WHERE item_id=?',params:[row.item_id]});
++  assert.equal(f.store.memoBytes,0);assert.equal(f.store.memo.size,0);
++  assert.equal(f.db.prepare('SELECT data FROM marks').get().data,row.data);
++ }finally{f.db.close()}
++});
+ test('SQLite archive keeps exact personal data in idempotent import and streamed backup',async()=>{const f=fixture();try{for(let i=0;i<2;i++)assert.equal((await f.call('/seed',{table:'marks',rows:[row]})).status,200);assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM marks').get().n,1);const r=await f.store.fetch(new Request('https://archive.internal/backup?user=perde-owner'));const data=await r.json();assert.deepEqual(data.watched['movie-550'],item);assert.deepEqual(data.hidden,{});assert.equal((await f.call('/seed',{table:'not_allowed',rows:[]})).status,400)}finally{f.db.close()}});
+ test('Failed SQL batch rolls back every write',async()=>{const f=fixture();try{const r=await f.call('/batch',{statements:[{sql:"INSERT INTO user_preferences VALUES(?,?,?)",params:['perde-owner','{}',1]},{sql:'INSERT INTO missing_table VALUES(?)',params:[1]}]});assert.equal(r.status,500);assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM user_preferences').get().n,0)}finally{f.db.close()}});
+ test('Rating writes preserve cached mark reads, while a mark write invalidates them',async()=>{const f=fixture();try{await f.call('/seed',{table:'marks',rows:[row]});const query={sql:'SELECT item_id FROM marks WHERE user_id=? AND active=1',params:['perde-household']};await f.call('/query',query);await f.call('/query',{sql:'INSERT INTO personal_ratings VALUES(?,?,?,?,?)',params:['perde-owner','movie-550',8,JSON.stringify(item),1]});await f.call('/query',query);assert.equal(f.reads(),1);await f.call('/batch',{statements:[{sql:'UPDATE marks SET active=0 WHERE item_id=?',params:['movie-550']}]});const result=await(await f.call('/query',query)).json();assert.deepEqual(result.results,[]);assert.equal(f.reads(),2)}finally{f.db.close()}});
+@@ -28,3 +45,18 @@
+   assert.deepEqual(backup.hidden['movie-1000'],{id:'movie-1000',title:'Synthetic 1000'});
+  }finally{raw.close()}
+ });
++
++test('maintenance writes durable public rows without changing personal records',async()=>{
++ const f=fixture(), originalFetch=globalThis.fetch;
++ try{
++  await f.call('/seed',{table:'marks',rows:[row]});
++  f.store.env.TMDB_API_KEY='fixture';
++  globalThis.fetch=async url=>Response.json(String(url).includes('/discover/')?{results:[{id:9}]}:{id:9,title:'Fixture',name:'Fixture'});
++  const run=await f.call('/maintenance/run',{});
++  assert.equal((await run.json()).status,'ok');
++  const read=path=>f.store.fetch(new Request('https://archive.internal'+path)).then(r=>r.json());
++  assert.equal((await read('/maintenance/status')).status,'ok');
++  assert.equal((await read('/maintenance/recent'))[0].id,9);
++  assert.deepEqual(f.db.prepare('SELECT * FROM marks').get().data,row.data);
++ }finally{globalThis.fetch=originalFetch;f.db.close()}
++});
+diff --git a/perde-daily/tests/availability-coverage.test.mjs b/perde-daily/tests/availability-coverage.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/perde-daily/tests/availability-coverage.test.mjs
+@@ -0,0 +1,41 @@
++import test from 'node:test';
++import assert from 'node:assert/strict';
++import {recoverUndated} from '../scripts/availability-coverage.mjs';
++
++const title = (id, year, genres = [], countries = [], offers = []) => ({id, objectType:'MOVIE',
++  content:{originalReleaseYear:year, genres, productionCountries:countries}, offers});
++function source(rows, pageSize = 2) {
++  return async (after, f) => {
++    const matches = rows.filter(n => (!f.objectTypes || f.objectTypes.includes(n.objectType)) &&
++      (!f.releaseYear || (n.content.originalReleaseYear >= f.releaseYear.min && n.content.originalReleaseYear <= f.releaseYear.max)) &&
++      (!f.genres || f.genres.some(v=>n.content.genres.includes(v))) &&
++      (!f.excludeGenres || !f.excludeGenres.some(v=>n.content.genres.includes(v))) &&
++      (!f.productionCountries || f.productionCountries.some(v=>n.content.productionCountries.includes(v))) &&
++      (!f.excludeProductionCountries || !f.excludeProductionCountries.some(v=>n.content.productionCountries.includes(v))));
++    const offset=Number(after||0), end=offset+pageSize;
++    return {totalCount:matches.length, edges:matches.slice(offset,end).map(node=>({node})),
++      pageInfo:{hasNextPage:end<matches.length, endCursor:String(end)}};
++  };
++}
++test('undated year-zero titles survive both missing genre and unknown country partitions', async()=>{
++  const dated=Array.from({length:24},(_,i)=>title('tm'+i,2000,['drm'],['US']));
++  const unknown=[title('tm100',0,[],[],[{}]), title('tm101',0,['drm'],['ZZ'],[{}])];
++  unknown.push({...title('ts100',0,[],[],[{}]),objectType:'SHOW'});
++  const collected=new Map();
++  const coverage=await recoverUndated({read:source([...dated,...unknown]),
++    collect:data=>data.edges.forEach(({node})=>collected.set(node.id,node)),
++    genres:['drm'],countries:['US'],cap:10});
++  assert.deepEqual(coverage,{undated_titles:3,undated_with_offers:3});
++  for(const node of unknown) assert.equal(collected.get(node.id),node);
++});
++test('even one truncated undated record prevents a complete result',async()=>{
++  const rows=[title('tm1',2000),title('tm2',0)];
++  const real=source(rows,1);
++  const read=async(after,f)=>after?{totalCount:2,edges:[],pageInfo:{hasNextPage:false}}:real(after,f);
++  await assert.rejects(recoverUndated({read,collect:()=>{},genres:[],countries:[]}),/truncated/);
++});
++test('a repeated source cursor cannot hang the daily update',async()=>{
++  const read=async(after,f)=>({totalCount:f.releaseYear?1:2,
++    edges:[{node:title('tm1',2000)}],pageInfo:{hasNextPage:true,endCursor:'same'}});
++  await assert.rejects(recoverUndated({read,collect:()=>{},genres:[],countries:[]}),/did not advance/);
++});
 diff --git a/perde-daily/tests/bulk-marks.test.mjs b/perde-daily/tests/bulk-marks.test.mjs
 --- a/perde-daily/tests/bulk-marks.test.mjs
 +++ b/perde-daily/tests/bulk-marks.test.mjs
@@ -2564,6 +3083,134 @@ diff --git a/perde-daily/tests/empty-page-continuation.test.mjs b/perde-daily/te
    context.request++;
    timers[0]();
    assert.deepEqual(calls, [true]);
+diff --git a/perde-daily/tests/native-archive-copy.test.mjs b/perde-daily/tests/native-archive-copy.test.mjs
+new file mode 100644
+--- /dev/null
++++ b/perde-daily/tests/native-archive-copy.test.mjs
+@@ -0,0 +1,52 @@
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import {DatabaseSync} from 'node:sqlite';
++import {readFile} from 'node:fs/promises';
++import vm from 'node:vm';
++import {copyNativeArchivePage,nativeCopyStatus} from '../src/native-archive-copy.mjs';
++
++const sourceFile=await readFile(new URL('../src/archive-store.mjs',import.meta.url),'utf8');
++const schema=vm.runInNewContext(sourceFile.slice(sourceFile.indexOf('const SCHEMA=')+13,sourceFile.indexOf('const IMPORT=')).trim().slice(0,-1));
++function storage(db) {
++ return {sql:{exec(sql,...args){const rows=db.prepare(sql).all(...args);return {toArray:()=>rows}}},
++  transactionSync(fn){db.exec('BEGIN');try{fn();db.exec('COMMIT')}catch(error){db.exec('ROLLBACK');throw error}}};
++}
++function fixture(){
++ const origin=new DatabaseSync(':memory:'),target=new DatabaseSync(':memory:');
++ for(const db of [origin,target])db.exec(schema.join(';'));
++ target.exec("CREATE TABLE perde_native_copy(id INTEGER PRIMARY KEY,table_index INTEGER,cursor TEXT,copied INTEGER,day TEXT,pages INTEGER,last_copy TEXT)");
++ const insert=origin.prepare('INSERT INTO marks VALUES(?,?,?,?,?,?)');
++ for(let i=0;i<415;i++)insert.run('perde-household','watched','movie-'+i,'{}',Number(i%2===0),i);
++ origin.exec(`INSERT INTO user_preferences VALUES ('perde-owner','{"owner":true}',1), ('perde-viewer','{"owner":false}',2);
++ INSERT INTO personal_ratings VALUES ('perde-owner','movie-1',8,'{}',3);
++ INSERT INTO account_bootstrap VALUES ('perde-owner',4);
++ INSERT INTO platform_corrections VALUES ('movie-1',3,1,'test',5);`);
++ return {origin,target,source:{prepare(sql){return{bind(...args){return{all:async()=>({results:origin.prepare(sql).all(...args)})}}}}}};
++}
++test('migration resumes in bounded pages, preserves private rows, and never mutates its source',async()=>{
++ const {origin,target,source}=fixture();
++ try{
++  const clock=Date.parse('2026-12-10T07:00:00Z');
++  await copyNativeArchivePage(storage(target),source,clock);
++  assert.equal(nativeCopyStatus(storage(target)).copied,200);
++  await Promise.all([copyNativeArchivePage(storage(target),source,clock),copyNativeArchivePage(storage(target),source,clock)]);
++  assert.equal(nativeCopyStatus(storage(target)).copied,400);
++  for(let i=0;i<6;i++)await copyNativeArchivePage(storage(target),source,clock);
++  assert.equal(nativeCopyStatus(storage(target)).stage,'baseline_copied');
++  for(const table of ['marks','personal_ratings','user_preferences','account_bootstrap','platform_corrections']){
++   const query='SELECT * FROM '+table+' ORDER BY 1,2';
++   assert.deepEqual(target.prepare(query).all(),origin.prepare(query).all());
++  }
++ }finally{origin.close();target.close()}
++});
++test('pauses before the daily page budget and resumes after UTC midnight',async()=>{
++ const {origin,target,source}=fixture();
++ try{
++  target.exec("INSERT INTO perde_native_copy VALUES(1,0,'null',0,'2026-12-10',96,'')");
++  await copyNativeArchivePage(storage(target),source,Date.parse('2026-12-10T23:55Z'));
++  assert.equal(nativeCopyStatus(storage(target)).copied,0);
++  await copyNativeArchivePage(storage(target),source,Date.parse('2026-12-11T00:05Z'));
++  assert.equal(nativeCopyStatus(storage(target)).copied,200);
++ }finally{origin.close();target.close()}
++});
++
+diff --git a/perde-daily/tests/platform-cards.test.mjs b/perde-daily/tests/platform-cards.test.mjs
+--- a/perde-daily/tests/platform-cards.test.mjs
++++ b/perde-daily/tests/platform-cards.test.mjs
+@@ -3,3 +3,13 @@
+ const offer=(name='Netflix')=>[{id:8,name,types:['flatrate']}];
+ test('daily platform information appears on cards without opening title details',async()=>{const f=await fixture();f.api.remember('movie-1',{region:'TR',checked_at:f.now()-12*3600000,offers:offer()});f.api.observe();assert.match(f.el.textContent,/Netflix/);assert.doesNotMatch(f.el.textContent,/yükleniyor/)});
+ test('a refetched older snapshot retains fresher manual information and becomes displayable',async()=>{const f=await fixture();f.api.remember('movie-1',{region:'TR',checked_at:f.now(),offers:offer('Fresh platform')});f.advance(360000);f.api.observe();assert.match(f.el.textContent,/yükleniyor/);f.api.remember('movie-1',{region:'TR',checked_at:f.now()-12*3600000,offers:offer('Older platform')});f.api.observe();assert.match(f.el.textContent,/Fresh platform/);assert.doesNotMatch(f.el.textContent,/Older platform/)});
++
++test('a series-level provider match does not claim subscription access',async()=>{
++ const f=await fixture();
++ f.el.dataset.platforms='tv-43865';
++ f.api.remember('tv-43865',{region:'TR',checked_at:f.now(),offers:offer('Amazon Prime Video')});
++ f.api.observe();
++ assert.match(f.el.textContent,/Amazon Prime Video/);
++ assert.match(f.el.textContent,/^Kaynakta listelenen platformlar: Amazon Prime Video[.]$/);
++ assert.doesNotMatch(f.el.textContent,/Prime Video · Abonelik/);
++});
+diff --git a/perde-daily/tests/response-cache.test.mjs b/perde-daily/tests/response-cache.test.mjs
+--- a/perde-daily/tests/response-cache.test.mjs
++++ b/perde-daily/tests/response-cache.test.mjs
+@@ -7,7 +7,7 @@
+ 
+ test('stale catalogue results require a verified account revision and are discarded on account change',async()=>{
+  let now=1000000,available=true,verified=false,requests=0;
+- const context=vm.createContext({window:{},Date:{now:()=>now},URLSearchParams,Response,DOMException,
++ const context=vm.createContext({window:{},Date:{now:()=>now},URLSearchParams,Response,DOMException,setTimeout:fn=>setTimeout(fn,0),clearTimeout,
+   fetch:async()=>{requests++;return available?Response.json({results:[1]}):Response.json({error:'unavailable'},{status:503})}});
+  vm.runInContext(source,context);
+  const cache=context.window.PerdeResponseCache;
+@@ -27,3 +27,41 @@
+  cache.setOwner('other');
+  assert.equal((await cache.read(url)).status,503);
+ });
++
++function fixture(fetch,extra={}){
++ const context=vm.createContext({window:{},URLSearchParams,Response,DOMException,Date,
++  setTimeout:fn=>setTimeout(fn,0),clearTimeout,fetch,...extra});
++ vm.runInContext(source,context);return context.window.PerdeResponseCache;
++}
++test('transient read failures recover with one shared bounded retry chain',async()=>{
++ let calls=0;
++ const cache=fixture(async()=>++calls<3?Response.json({error:'unavailable'},{status:503}):Response.json({results:[7]}));
++ cache.setOwner('owner');
++ const responses=await Promise.all([cache.read('/api/catalog?path=discover/movie'),cache.read('/api/catalog?path=discover/movie')]);
++ assert.equal(calls,3);
++ for(const r of responses)assert.deepEqual(await r.json(),{results:[7]});
++ await cache.read('/api/catalog?path=discover/movie');assert.equal(calls,3);
++});
++test('persistent errors remain errors and successful reads are not retried',async()=>{
++ let calls=0;
++ const cache=fixture(async()=>{calls++;return Response.json({error:'unavailable'},{status:502})});
++ assert.equal((await cache.fetchRead('/api/perde-history')).status,502);assert.equal(calls,3);
++ const ok=fixture(async()=>{calls++;return Response.json({ok:true})});
++ assert.equal((await ok.fetchRead('/api/perde-history')).status,200);assert.equal(calls,4);
++});
++test('writes, authentication and quota failures are never automatically replayed',async()=>{
++ for(const [method,status]of [['POST',503],['GET',401],['GET',403],['GET',429]]){
++  let calls=0;const cache=fixture(async()=>{calls++;return Response.json({error:'failed'},{status})});
++  assert.equal((await cache.fetchRead('/api/marks',{method})).status,status);assert.equal(calls,1);
++ }
++});
++test('changing a filter aborts the pending retry before another read',async()=>{
++ const controller=new AbortController();let calls=0;
++ const cache=fixture(async()=>{calls++;return Response.json({error:'unavailable'},{status:503})},{setTimeout:fn=>setTimeout(()=>{controller.abort();fn()},0)});
++ await assert.rejects(cache.fetchRead('/api/catalog-index',{signal:controller.signal}),e=>e.name==='AbortError');
++ assert.equal(calls,1);
++});
++test('a transient network disconnect can recover without a false empty response',async()=>{
++ let calls=0;const cache=fixture(async()=>{if(++calls===1){const e=Error('fetch failed');e.name='TypeError';throw e;}return Response.json({results:[8]})});
++ assert.deepEqual(await(await cache.fetchRead('/api/catalog-index')).json(),{results:[8]});assert.equal(calls,2);
++});
 diff --git a/perde-daily/tests/runtime.test.mjs b/perde-daily/tests/runtime.test.mjs
 --- a/perde-daily/tests/runtime.test.mjs
 +++ b/perde-daily/tests/runtime.test.mjs
@@ -2721,6 +3368,40 @@ diff --git a/perde-daily/tests/sync-budget.test.mjs b/perde-daily/tests/sync-bud
  });
  
  test('large full-archive caches are replaced only after the pending queue was stored',()=>{
+diff --git a/perde-daily/tests/test_daily_availability_source.py b/perde-daily/tests/test_daily_availability_source.py
+--- a/perde-daily/tests/test_daily_availability_source.py
++++ b/perde-daily/tests/test_daily_availability_source.py
+@@ -31,7 +31,8 @@
+         self.assertEqual(records['movie-792754'], older)
+         self.assertEqual(report['rejected_identity_matches'], 1)
+     def test_verified_same_day_snapshot_avoids_another_full_scan(self):
+-        source = {'region': 'TR', 'total': 43102, 'checked_at': int(dt.datetime.now(dt.timezone.utc).timestamp()*1000), 'titles': []}
++        source = {'region': 'TR', 'total': 43102, 'expected': 43102, 'coverage_version': 2,
++                  'checked_at': int(dt.datetime.now(dt.timezone.utc).timestamp()*1000), 'titles': []}
+         def response(request, timeout):
+             self.assertEqual(request.get_header('User-agent'), 'PerdeDaily/1.0')
+             return io.BytesIO(gzip.compress(json.dumps(source).encode()))
+@@ -51,6 +52,20 @@
+         self.assertEqual(records['movie-123']['availability']['offers'][0]['id'], 8)
+         self.assertEqual(records['tv-456']['availability']['offers'][0]['id'], 119)
+         self.assertEqual(report['mapped_titles'], 2)
++
++    def test_old_same_day_partial_snapshot_must_be_rescanned(self):
++        old = {'region': 'TR', 'total': 43408, 'expected': 43501,
++               'checked_at': int(dt.datetime.now(dt.timezone.utc).timestamp()*1000), 'titles': []}
++        fresh = {**old, 'total': 43501, 'coverage_version': 2}
++        def response(request, timeout):
++            return io.BytesIO(gzip.compress(json.dumps(old).encode()))
++        def scan(args, check):
++            pathlib.Path(args[-1]).write_text(json.dumps(fresh), encoding='utf-8')
++        with tempfile.TemporaryDirectory() as directory, patch('availability_source.urllib.request.urlopen', side_effect=response), patch('availability_source.subprocess.run', side_effect=scan) as run:
++            result = refresh_source(pathlib.Path(directory)/'source.json')
++            self.assertEqual(result['refresh_status'], 'fresh')
++            self.assertEqual(result['total'], 43501)
++            run.assert_called_once()
+ 
+     def test_missing_tmdb_mapping_gets_stable_separate_identity(self):
+         film = node('tm10', 2025, 8)
 diff --git a/perde-daily/tests/test_daily_catalog.py b/perde-daily/tests/test_daily_catalog.py
 --- a/perde-daily/tests/test_daily_catalog.py
 +++ b/perde-daily/tests/test_daily_catalog.py
@@ -3091,219 +3772,6 @@ diff --git a/perde-daily/vendor/sqlite-runtime.cjs b/perde-daily/vendor/sqlite-r
  function X(a,b,d){a=ab("/dev/"+a);var c=wb(!!b,!!d);X.Jb??(X.Jb=64);var e=X.Jb++<<8|0;lb(e,{open(g){g.seekable=!1},close(){d?.buffer?.length&&d(10)},read(g,n,r,v){for(var l=0,z=0;z<v;z++){try{var F=b()}catch(ba){throw new O(29);}if(F===void 0&&!l)throw new O(6);if(F===null||F===void 0)break;l++;n[r+z]=F}l&&(g.node.atime=Date.now());return l},write(g,n,r,v){for(var l=0;l<v;l++)try{d(n[r+l])}catch(z){throw new O(29);}v&&(g.node.mtime=g.node.ctime=Date.now());return l}});Yb(a,c,e)}var Y={},I,J,L;
  function Kc(a,b,d=!1){if(b.charAt(0)==="/")return b;a=a===-100?"/":V(a).path;if(b.length==0){if(!d)throw new O(44);return a}return a+"/"+b}
  function Lc(a,b){J[a>>2]=b.dev;J[a+4>>2]=b.mode;J[a+8>>2]=b.nlink;J[a+12>>2]=b.uid;J[a+16>>2]=b.gid;J[a+20>>2]=b.rdev;L[a+24>>3]=BigInt(b.size);I[a+32>>2]=4096;I[a+36>>2]=b.blocks;var d=b.atimeMs??b.atime.getTime(),c=b.mtimeMs??b.mtime.getTime(),e=b.ctimeMs??b.ctime.getTime();L[a+40>>3]=BigInt(Math.floor(d/1E3));J[a+48>>2]=Math.floor(d%1E3*1E6);L[a+56>>3]=BigInt(Math.floor(c/1E3));J[a+64>>2]=Math.floor(c%1E3*1E6);L[a+72>>3]=BigInt(Math.floor(e/1E3));J[a+80>>2]=Math.floor(e%1E3*1E6);L[a+88>>3]=BigInt(b.ino);
-diff --git a/perde-daily/src/native-archive-copy.mjs b/perde-daily/src/native-archive-copy.mjs
-new file mode 100644
---- /dev/null
-+++ b/perde-daily/src/native-archive-copy.mjs
-@@ -0,0 +1,49 @@
-+import {archiveStub,durableDatabase} from './store-adapter.mjs';
-+
-+const tables = [
-+ ['marks','user_id,kind,item_id','data,active,updated_at'],
-+ ['personal_ratings','user_id,item_id','rating,data,updated_at'],
-+ ['user_preferences','user_id','data,updated_at'],
-+ ['account_bootstrap','user_id','initialized_at'],
-+ ['platform_corrections','item_id,provider_id','blocked,note,updated_at']
-+];
-+// A marks row updates at most three SQLite rows including its indexes.
-+// 200 rows per tick leaves over 40,000 daily writes for the existing archive.
-+const pageSize = 200;
-+export function nativeMigrationStub(env) {
-+ return env.NATIVE_ARCHIVE.get(env.NATIVE_ARCHIVE.idFromName('household-native-v1'));
-+}
-+
-+export async function copyNativeArchivePage(storage,source,now=Date.now()) {
-+ const sql=storage.sql;
-+ const day=new Date(now).toISOString().slice(0,10);
-+ const current=sql.exec("SELECT * FROM perde_native_copy WHERE id=1").toArray()[0];
-+ const state=current||{table_index:0,cursor:'null',copied:0,day:'',pages:0};
-+ if(state.table_index>=tables.length||(state.day===day&&state.pages>=96))return;
-+ const [table,keySpec,valueSpec]=tables[state.table_index];
-+ const keys=keySpec.split(',');
-+ const columns=[...keys,...valueSpec.split(',')];
-+ const cursor=JSON.parse(state.cursor);
-+ const where=cursor?' WHERE ('+keys.join(',')+') > ('+keys.map(()=>'?').join(',')+')':'';
-+ const statement=source.prepare('SELECT '+columns.join(',')+' FROM '+table+where+' ORDER BY '+keys.join(',')+' LIMIT ?');
-+ const {results:rows}=await statement.bind(...(cursor||[]),pageSize).all();
-+ storage.transactionSync(()=>{
-+  const latest=sql.exec("SELECT * FROM perde_native_copy WHERE id=1").toArray()[0];
-+  if(JSON.stringify(latest)!==JSON.stringify(current))return;
-+  const statement='INSERT INTO '+table+'('+columns.join(',')+') VALUES('+columns.map(()=>'?').join(',')+') ON CONFLICT DO NOTHING';
-+  for(const row of rows)sql.exec(statement,...columns.map(column=>row[column]));
-+  const finished=rows.length<pageSize;
-+  const next=finished?null:keys.map(key=>rows.at(-1)[key]);
-+  sql.exec("INSERT INTO perde_native_copy VALUES(1,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET table_index=excluded.table_index,cursor=excluded.cursor,copied=excluded.copied,day=excluded.day,pages=excluded.pages,last_copy=excluded.last_copy",
-+   state.table_index+Number(finished),JSON.stringify(next),state.copied+rows.length,day,(state.day===day?state.pages:0)+1,new Date(now).toISOString());
-+ });
-+}
-+
-+export function nativeCopyStatus(storage) {
-+ const row=storage.sql.exec("SELECT table_index,copied,day,pages,last_copy FROM perde_native_copy WHERE id=1").toArray()[0];
-+ return row?{...row,stage:row.table_index===tables.length?'baseline_copied':'copying'}:{stage:'waiting',copied:0};
-+}
-+
-+export function copyFromLiveArchive(storage,env) {
-+ return copyNativeArchivePage(storage,durableDatabase(archiveStub(env)));
-+}
-diff --git a/perde-daily/src/archive-store.mjs b/perde-daily/src/archive-store.mjs
---- a/perde-daily/src/archive-store.mjs
-+++ b/perde-daily/src/archive-store.mjs
-@@ -1,4 +1,6 @@
- import {DurableObject} from 'cloudflare:workers';
-+import {copyFromLiveArchive,nativeCopyStatus} from './native-archive-copy.mjs';
-+import {refresh} from './maintenance.mjs';
- const SCHEMA=[
-  "CREATE TABLE IF NOT EXISTS marks(user_id TEXT NOT NULL,kind TEXT NOT NULL,item_id TEXT NOT NULL,data TEXT NOT NULL,active INTEGER NOT NULL DEFAULT 1,updated_at INTEGER NOT NULL,PRIMARY KEY(user_id,kind,item_id)) WITHOUT ROWID",
-  'CREATE INDEX IF NOT EXISTS marks_user_active_item ON marks(user_id,active,item_id,kind)',
-@@ -20,11 +22,12 @@
- export class ArchiveStore extends DurableObject{
-  constructor(ctx,env){super(ctx,env);this.state=ctx;this.env=env;this.memo=new Map();this.memoBytes=0;this.stats={storage:env.PERDE_STORE||'durable',queries:0,cacheHits:0,rowsRead:0,rowsWritten:0,maxRowsRead:0};this.remote=env.PERDE_STORE==='d1'?env.PERSONAL_DB:null;
-   if(env.PERDE_STORE==='kv'){
--   const pending=import('./kv-sql.mjs').then(m=>m.kvDatabase(env.ARCHIVE_KV,()=>{this.memo.clear();this.memoBytes=0},ctx.storage));this.kvPending=pending;
--   const statement=(sql,params=[])=>({sql,params,bind(...values){return statement(sql,values)},async all(){return(await pending).prepare(sql).bind(...params).all()},async run(){return this.all()},async first(column){const row=(await this.all()).results[0];return row?(column?row[column]:row):null},async raw(options){const d=await this.all(),rows=d.results.map(r=>d.columns.map(k=>r[k]));return options?.columnNames?[d.columns,...rows]:rows}});
--   this.remote={prepare:sql=>statement(sql),async batch(statements){return(await pending).batch(statements)},async exec(sql){return(await pending).prepare(sql).all()}};
-+   const pending=()=>this.kvPending??=import('./kv-sql.mjs').then(m=>m.kvDatabase(env.ARCHIVE_KV,()=>{this.memo.clear();this.memoBytes=0},ctx.storage,Boolean(env.NATIVE_ARCHIVE)));this.openKv=pending;
-+   const statement=(sql,params=[])=>({sql,params,bind(...values){return statement(sql,values)},async all(){return(await pending()).prepare(sql).bind(...params).all()},async run(){return this.all()},async first(column){const row=(await this.all()).results[0];return row?(column?row[column]:row):null},async raw(options){const d=await this.all(),rows=d.results.map(r=>d.columns.map(k=>r[k]));return options?.columnNames?[d.columns,...rows]:rows}});
-+   this.remote={prepare:sql=>statement(sql),async batch(statements){return(await pending()).batch(statements)},async exec(sql){return(await pending()).prepare(sql).all()}};
-   }
--  if(!this.remote)for(const sql of SCHEMA)ctx.storage.sql.exec(sql)
-+  if(!this.remote)for(const sql of SCHEMA)ctx.storage.sql.exec(sql);
-+  else if(env.PERDE_STORE==='kv')for(const sql of SCHEMA)if(/\b(catalog|watch_availability|perde_metadata|maintenance_state)\b/.test(sql))ctx.storage.sql.exec(sql);
-  }
-  execute(sql,params=[]){
-    if(this.remote){
-@@ -73,7 +76,18 @@
-  async fetch(request){
-    const url=new URL(request.url);
-    try{
--     if(url.pathname==='/stats'){const kv=this.kvPending?await this.kvPending:null;if(kv)await kv.ready;return Response.json({...this.stats,...(kv?{kv:kv.stats}:{})},{headers:{'Cache-Control':'no-store'}})}
-+     if(url.pathname==='/maintenance/recent'&&request.method==='GET'){
-+       const rows=this.state.storage.sql.exec('SELECT snapshot FROM catalog WHERE adult=0 ORDER BY detail_at DESC LIMIT 100').toArray();
-+       return Response.json(rows.map(row=>JSON.parse(row.snapshot)));
-+     }
-+     if(url.pathname==='/maintenance/status'&&request.method==='GET'){
-+       const row=this.state.storage.sql.exec("SELECT data FROM maintenance_state WHERE id='refresh'").toArray()[0];
-+       return Response.json(row?JSON.parse(row.data):null);
-+     }
-+     if(url.pathname==='/maintenance/run'&&request.method==='POST'){
-+       return Response.json(await refresh({...this.env,DB:maintenanceDatabase(this.state.storage)}));
-+     }
-+     if(url.pathname==='/stats'){const kv=this.openKv?await this.openKv():null;if(kv)await kv.ready;return Response.json({...this.stats,...(kv?{kv:kv.stats}:{})},{headers:{'Cache-Control':'no-store'}})}
-      if(url.pathname==='/dispatch'&&this.remote){
-       const target=new URL(url.searchParams.get('target')),forwarded=new Request(target,request),user=request.headers.get('oai-authenticated-user-id');
-       const [{default:application},{householdDatabase}]=await Promise.all([import('../vendor/application.mjs'),import('./database.mjs')]);
-@@ -104,3 +118,25 @@
-  }
- }
- 
-+
-+export class NativeArchiveStage extends DurableObject {
-+ constructor(ctx,env){
-+  super(ctx,env);this.ctx=ctx;this.env=env;
-+  for(const schema of SCHEMA)ctx.storage.sql.exec(schema);
-+  ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS perde_native_copy(id INTEGER PRIMARY KEY,table_index INTEGER NOT NULL,cursor TEXT NOT NULL,copied INTEGER NOT NULL,day TEXT NOT NULL,pages INTEGER NOT NULL,last_copy TEXT NOT NULL)");
-+ }
-+ async fetch(request){
-+  const path=new URL(request.url).pathname;
-+  if(path==='/copy'&&request.method==='POST')await copyFromLiveArchive(this.ctx.storage,this.env);
-+  else if(path!=='/status'||request.method!=='GET')return new Response(null,{status:404});
-+  return Response.json(nativeCopyStatus(this.ctx.storage));
-+ }
-+}
-+
-+function maintenanceDatabase(storage){
-+ function prepare(sql,params=[]){
-+  const execute=()=>storage.sql.exec(sql,...params).toArray();
-+  return {bind:(...values)=>prepare(sql,values),run:execute,first:()=>execute()[0]??null};
-+ }
-+ return {prepare,batch:statements=>storage.transactionSync(()=>statements.map(statement=>statement.run()))};
-+}
-diff --git a/perde-daily/tests/native-archive-copy.test.mjs b/perde-daily/tests/native-archive-copy.test.mjs
-new file mode 100644
---- /dev/null
-+++ b/perde-daily/tests/native-archive-copy.test.mjs
-@@ -0,0 +1,52 @@
-+import assert from 'node:assert/strict';
-+import test from 'node:test';
-+import {DatabaseSync} from 'node:sqlite';
-+import {readFile} from 'node:fs/promises';
-+import vm from 'node:vm';
-+import {copyNativeArchivePage,nativeCopyStatus} from '../src/native-archive-copy.mjs';
-+
-+const sourceFile=await readFile(new URL('../src/archive-store.mjs',import.meta.url),'utf8');
-+const schema=vm.runInNewContext(sourceFile.slice(sourceFile.indexOf('const SCHEMA=')+13,sourceFile.indexOf('const IMPORT=')).trim().slice(0,-1));
-+function storage(db) {
-+ return {sql:{exec(sql,...args){const rows=db.prepare(sql).all(...args);return {toArray:()=>rows}}},
-+  transactionSync(fn){db.exec('BEGIN');try{fn();db.exec('COMMIT')}catch(error){db.exec('ROLLBACK');throw error}}};
-+}
-+function fixture(){
-+ const origin=new DatabaseSync(':memory:'),target=new DatabaseSync(':memory:');
-+ for(const db of [origin,target])db.exec(schema.join(';'));
-+ target.exec("CREATE TABLE perde_native_copy(id INTEGER PRIMARY KEY,table_index INTEGER,cursor TEXT,copied INTEGER,day TEXT,pages INTEGER,last_copy TEXT)");
-+ const insert=origin.prepare('INSERT INTO marks VALUES(?,?,?,?,?,?)');
-+ for(let i=0;i<415;i++)insert.run('perde-household','watched','movie-'+i,'{}',Number(i%2===0),i);
-+ origin.exec(`INSERT INTO user_preferences VALUES ('perde-owner','{"owner":true}',1), ('perde-viewer','{"owner":false}',2);
-+ INSERT INTO personal_ratings VALUES ('perde-owner','movie-1',8,'{}',3);
-+ INSERT INTO account_bootstrap VALUES ('perde-owner',4);
-+ INSERT INTO platform_corrections VALUES ('movie-1',3,1,'test',5);`);
-+ return {origin,target,source:{prepare(sql){return{bind(...args){return{all:async()=>({results:origin.prepare(sql).all(...args)})}}}}}};
-+}
-+test('migration resumes in bounded pages, preserves private rows, and never mutates its source',async()=>{
-+ const {origin,target,source}=fixture();
-+ try{
-+  const clock=Date.parse('2026-12-10T07:00:00Z');
-+  await copyNativeArchivePage(storage(target),source,clock);
-+  assert.equal(nativeCopyStatus(storage(target)).copied,200);
-+  await Promise.all([copyNativeArchivePage(storage(target),source,clock),copyNativeArchivePage(storage(target),source,clock)]);
-+  assert.equal(nativeCopyStatus(storage(target)).copied,400);
-+  for(let i=0;i<6;i++)await copyNativeArchivePage(storage(target),source,clock);
-+  assert.equal(nativeCopyStatus(storage(target)).stage,'baseline_copied');
-+  for(const table of ['marks','personal_ratings','user_preferences','account_bootstrap','platform_corrections']){
-+   const query='SELECT * FROM '+table+' ORDER BY 1,2';
-+   assert.deepEqual(target.prepare(query).all(),origin.prepare(query).all());
-+  }
-+ }finally{origin.close();target.close()}
-+});
-+test('pauses before the daily page budget and resumes after UTC midnight',async()=>{
-+ const {origin,target,source}=fixture();
-+ try{
-+  target.exec("INSERT INTO perde_native_copy VALUES(1,0,'null',0,'2026-12-10',96,'')");
-+  await copyNativeArchivePage(storage(target),source,Date.parse('2026-12-10T23:55Z'));
-+  assert.equal(nativeCopyStatus(storage(target)).copied,0);
-+  await copyNativeArchivePage(storage(target),source,Date.parse('2026-12-11T00:05Z'));
-+  assert.equal(nativeCopyStatus(storage(target)).copied,200);
-+ }finally{origin.close();target.close()}
-+});
-+
-diff --git a/perde-daily/tests/archive-store.test.mjs b/perde-daily/tests/archive-store.test.mjs
---- a/perde-daily/tests/archive-store.test.mjs
-+++ b/perde-daily/tests/archive-store.test.mjs
-@@ -1,5 +1,5 @@
- import test from 'node:test';import assert from 'node:assert/strict';import {DatabaseSync} from 'node:sqlite';import {readFile} from 'node:fs/promises';
--const source=(await readFile(new URL('../src/archive-store.mjs',import.meta.url),'utf8')).replace("import {DurableObject} from 'cloudflare:workers';",'class DurableObject {}');
-+const source=(await readFile(new URL('../src/archive-store.mjs',import.meta.url),'utf8')).replace("'./maintenance.mjs'",JSON.stringify(new URL('../src/maintenance.mjs',import.meta.url).href)).replace("import {DurableObject} from 'cloudflare:workers';",'class DurableObject {}').replace("'./native-archive-copy.mjs'",JSON.stringify(new URL('../src/native-archive-copy.mjs',import.meta.url).href));
- const {ArchiveStore}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
- function fixture(){const db=new DatabaseSync(':memory:');let markReads=0;const storage={sql:{exec(sql,...args){if(/^SELECT item_id FROM marks/i.test(sql))markReads++;const before=db.prepare('SELECT total_changes() AS n').get().n,stmt=db.prepare(sql),results=stmt.all(...args);const cursor={columnNames:stmt.columns().map(c=>c.name),toArray:()=>results,rowsRead:results.length,rowsWritten:db.prepare('SELECT total_changes() AS n').get().n-before,[Symbol.iterator]:()=>results[Symbol.iterator]()};return cursor}},transactionSync(fn){db.exec('BEGIN');try{const value=fn();db.exec('COMMIT');return value}catch(e){db.exec('ROLLBACK');throw e}}};const store=new ArchiveStore({storage},{});const call=async(path,body)=>store.fetch(new Request('https://archive.internal'+path,{method:'POST',body:JSON.stringify(body)}));return{db,store,call,reads:()=>markReads}}
- const item={id:'movie-550',title:'Türkçe ve "alıntı"',type:'movie'},row={user_id:'perde-household',kind:'watched',item_id:'movie-550',data:JSON.stringify(item),active:1,updated_at:1};
-@@ -28,3 +28,18 @@
-   assert.deepEqual(backup.hidden['movie-1000'],{id:'movie-1000',title:'Synthetic 1000'});
-  }finally{raw.close()}
- });
-+
-+test('maintenance writes durable public rows without changing personal records',async()=>{
-+ const f=fixture(), originalFetch=globalThis.fetch;
-+ try{
-+  await f.call('/seed',{table:'marks',rows:[row]});
-+  f.store.env.TMDB_API_KEY='fixture';
-+  globalThis.fetch=async url=>Response.json(String(url).includes('/discover/')?{results:[{id:9}]}:{id:9,title:'Fixture',name:'Fixture'});
-+  const run=await f.call('/maintenance/run',{});
-+  assert.equal((await run.json()).status,'ok');
-+  const read=path=>f.store.fetch(new Request('https://archive.internal'+path)).then(r=>r.json());
-+  assert.equal((await read('/maintenance/status')).status,'ok');
-+  assert.equal((await read('/maintenance/recent'))[0].id,9);
-+  assert.deepEqual(f.db.prepare('SELECT * FROM marks').get().data,row.data);
-+ }finally{globalThis.fetch=originalFetch;f.db.close()}
-+});
 diff --git a/perde-daily/wrangler.jsonc b/perde-daily/wrangler.jsonc
 --- a/perde-daily/wrangler.jsonc
 +++ b/perde-daily/wrangler.jsonc
@@ -3329,94 +3797,3 @@ diff --git a/perde-daily/wrangler.jsonc b/perde-daily/wrangler.jsonc
      }
    ],
    "vars": {
-diff --git a/perde-daily/src/kv-sql.mjs b/perde-daily/src/kv-sql.mjs
---- a/perde-daily/src/kv-sql.mjs
-+++ b/perde-daily/src/kv-sql.mjs
-@@ -2,7 +2,7 @@
- import wasm from '../vendor/sqlite-runtime.wasm';
- import {memoryDatabase} from './memory-sql.mjs';
- import {durableJournalNamespace} from './durable-journal.mjs';
--export function kvDatabase(namespace,onReplay,storage){
-- const journal=durableJournalNamespace(namespace,storage),db=memoryDatabase(journal,initSQL,wasm,onReplay);
-+export function kvDatabase(namespace,onReplay,storage,preserveJournal=false){
-+ const journal=durableJournalNamespace(namespace,storage),db=memoryDatabase(preserveJournal?{...journal,delete:undefined}:journal,initSQL,wasm,onReplay);
-  Object.assign(db.stats,{journalBackend:'durable_sql',journalSql:journal.stats});return db;
- }
-diff --git a/perde-daily/public/platforms.js b/perde-daily/public/platforms.js
---- a/perde-daily/public/platforms.js
-+++ b/perde-daily/public/platforms.js
-@@ -14,10 +14,10 @@
-  async function loadOptions(){const status=document.querySelector('#providerStatus');try{const r=await fetch('/api/platforms');if(!r.ok)throw Error();const d=await r.json();if(Number.isFinite(d.correction_revision)&&state.correctionRevision!==d.correction_revision){state.correctionRevision=d.correction_revision;state.cache.clear();window.dispatchEvent(new Event('perde-platform-correction'))}const removed=(d.results||[]).filter(p=>/^youtube$/i.test(p.name.trim()));let changed=false;for(const p of removed)if(state.selected.delete(p.id))changed=true;state.options=(d.results||[]).filter(p=>!/^youtube$/i.test(p.name.trim()));if(changed)save();status.textContent='Yaygın platformlar üstte. Birden fazla seçebilirsin. Seçim yoksa tüm arşiv görünür.';document.querySelector('#retryProviders').hidden=true;updateChoices();if(changed)state.onChange?.()}catch{status.textContent='Platform listesi yüklenemedi. Yeniden deneyebilirsin.';document.querySelector('#retryProviders').hidden=false}}
-  function clear(notify=true){state.selected.clear();state.access='all';save();updateChoices();if(notify)state.onChange?.()}
-  function remember(id,data){if(!Array.isArray(data?.offers)||data.region!==region||!Number.isFinite(data.checked_at))return;const previous=state.cache.get(id);if(previous?.checked_at>data.checked_at){previous.cached_at=Date.now();return}state.cache.set(id,{...data,cached_at:Date.now()})}
-- function summary(data){if(!data)return 'Platform bilgisi yükleniyor…';if(data.error)return 'Platform bilgisi şu an doğrulanamadı.';if(!data.offers?.length)return 'Türkiye için güncel platform bilgisi bulunamadı.';return 'Kaynakta listeleniyor; erişim doğrulanmadı · '+data.offers.map(p=>p.name+' · '+p.types.map(t=>labels[t]||t).join(', ')).join(' / ')}
-+ function summary(data,id){if(!data)return 'Platform bilgisi yükleniyor…';if(data.error)return 'Platform bilgisi şu an doğrulanamadı.';if(!data.offers?.length)return 'Türkiye için güncel platform bilgisi bulunamadı.';if(id?.startsWith('tv-'))return 'Kaynakta listelenen platformlar: '+data.offers.map(p=>p.name).join(', ')+'.';return 'Kaynakta listeleniyor; erişim doğrulanmadı · '+data.offers.map(p=>p.name+' · '+p.types.map(t=>labels[t]||t).join(', ')).join(' / ')}
-  function reportButton(container,id){const b=document.createElement('button');b.type='button';b.textContent='Platform bilgisini düzelt';b.style.cssText='font-size:12px;padding:5px 8px;margin-top:10px';b.onclick=()=>{document.querySelector('#platformCorrectionDialog')?.remove();const dialog=document.createElement('dialog');dialog.id='platformCorrectionDialog';dialog.style.cssText='max-width:500px;background:#192019;color:white;border:1px solid #647259;border-radius:12px;padding:24px';dialog.innerHTML='<h3>Türkiye platform bilgisini düzelt</h3><p>Bu düzeltme ortak arşivinize uygulanır. Günlük kaynak yenilemesi düzeltmenizi silmez.</p><label>Platform<select id="correctionProvider">'+state.options.map(p=>'<option value="'+p.id+'">'+escape(p.name)+'</option>').join('')+'</select></label><label>Not<input id="correctionNote" maxlength="500" placeholder="Örn. Türkiye hesabımda bulunmuyor"></label><button id="correctionBlock">Bu platformda yok</button> <button id="correctionRestore">Kaynak bilgisine dön</button> <button id="correctionClose">Kapat</button><p id="correctionStatus" role="status"></p>';document.body.append(dialog);dialog.querySelector('#correctionClose').onclick=()=>dialog.close();async function saveCorrection(blocked){const status=dialog.querySelector('#correctionStatus');status.textContent='Kaydediliyor…';try{const r=await fetch('/api/platform-corrections',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({itemId:id,providerId:Number(dialog.querySelector('#correctionProvider').value),blocked,note:dialog.querySelector('#correctionNote').value||'Arşiv sahibi düzeltmesi'})});if(!r.ok)throw Error();state.cache.delete(id);status.textContent='Düzeltme kaydedildi.';await detail(id,true);window.dispatchEvent(new Event('perde-platform-correction'))}catch{status.textContent='Düzeltme kaydedilemedi. Yalnız arşiv sahibi değiştirebilir.'}}dialog.querySelector('#correctionBlock').onclick=()=>saveCorrection(true);dialog.querySelector('#correctionRestore').onclick=()=>saveCorrection(false);dialog.showModal()};container.append(b)}
- 
-- function paint(){for(const el of document.querySelectorAll('[data-platforms]')){const d=dataFor(el.dataset.platforms);const text=summary(d);if(el.textContent!==text)el.textContent=text;el.title=d?.checked_at?'Türkiye · Kaynak sorgusu: '+new Date(d.checked_at).toLocaleString('tr-TR'):''}}
-+ function paint(){for(const el of document.querySelectorAll('[data-platforms]')){const d=dataFor(el.dataset.platforms);const text=summary(d,el.dataset.platforms);if(el.textContent!==text)el.textContent=text;el.title=d?.checked_at?'Türkiye · Kaynak sorgusu: '+new Date(d.checked_at).toLocaleString('tr-TR'):''}}
-  function request(ids){for(const id of ids)if(/^(movie|tv)-\d+$/.test(id)&&!dataFor(id)&&!state.pending.has(id))state.queued.add(id);if(!state.timer)state.timer=setTimeout(()=>{state.timer=null;flush()},60)}
-  async function flush(){if(state.busy||!state.queued.size)return;state.busy=true;const ids=[...state.queued].slice(0,24);ids.forEach(id=>{state.queued.delete(id);state.pending.add(id)});try{const r=await fetch('/api/platforms?items='+encodeURIComponent(ids.join(',')));if(!r.ok)throw Error();const d=await r.json();for(const id of ids){const value=d.results?.[id];if(Array.isArray(value?.offers)&&value.region===region)remember(id,value);else if(!dataFor(id))state.cache.set(id,{error:true,error_at:Date.now()})}}catch{ids.forEach(id=>state.cache.set(id,{error:true,error_at:Date.now()}))}finally{ids.forEach(id=>state.pending.delete(id));state.busy=false;paint();state.onResults?.();if(state.queued.size)flush()}}
-  const observed=new Set();
-diff --git a/perde-daily/tests/platform-cards.test.mjs b/perde-daily/tests/platform-cards.test.mjs
---- a/perde-daily/tests/platform-cards.test.mjs
-+++ b/perde-daily/tests/platform-cards.test.mjs
-@@ -3,3 +3,13 @@
- const offer=(name='Netflix')=>[{id:8,name,types:['flatrate']}];
- test('daily platform information appears on cards without opening title details',async()=>{const f=await fixture();f.api.remember('movie-1',{region:'TR',checked_at:f.now()-12*3600000,offers:offer()});f.api.observe();assert.match(f.el.textContent,/Netflix/);assert.doesNotMatch(f.el.textContent,/yükleniyor/)});
- test('a refetched older snapshot retains fresher manual information and becomes displayable',async()=>{const f=await fixture();f.api.remember('movie-1',{region:'TR',checked_at:f.now(),offers:offer('Fresh platform')});f.advance(360000);f.api.observe();assert.match(f.el.textContent,/yükleniyor/);f.api.remember('movie-1',{region:'TR',checked_at:f.now()-12*3600000,offers:offer('Older platform')});f.api.observe();assert.match(f.el.textContent,/Fresh platform/);assert.doesNotMatch(f.el.textContent,/Older platform/)});
-+
-+test('a series-level provider match does not claim subscription access',async()=>{
-+ const f=await fixture();
-+ f.el.dataset.platforms='tv-43865';
-+ f.api.remember('tv-43865',{region:'TR',checked_at:f.now(),offers:offer('Amazon Prime Video')});
-+ f.api.observe();
-+ assert.match(f.el.textContent,/Amazon Prime Video/);
-+ assert.match(f.el.textContent,/^Kaynakta listelenen platformlar: Amazon Prime Video[.]$/);
-+ assert.doesNotMatch(f.el.textContent,/Prime Video · Abonelik/);
-+});
-
-diff --git a/perde-daily/src/maintenance.mjs b/perde-daily/src/maintenance.mjs
---- a/perde-daily/src/maintenance.mjs
-+++ b/perde-daily/src/maintenance.mjs
-@@ -27,6 +27,17 @@ export async function saveDetail(env,type,detail) {
-   ]);
-   return availability;
- }
-+async function refreshDetail(env,type,id) {
-+  let detail;
-+  try {
-+    detail=await tmdb(env,type+'/'+id,{append_to_response:'watch/providers,external_ids'});
-+  } catch(error) {
-+    if(error.message==='tmdb_http_404')return false;
-+    throw error;
-+  }
-+  await saveDetail(env,type,detail);
-+  return true;
-+}
- export async function refresh(env,now=Date.now()) {
-   const started=new Date(now).toISOString();
-   try {
-@@ -36,10 +47,18 @@ export async function refresh(env,now=Date.now()) {
-     const today=new Date(now).toISOString().slice(0,10);
-     const recent=await tmdb(env,'discover/'+type,{sort_by:type==='movie'?'primary_release_date.desc':'first_air_date.desc',page,include_adult:false,[type==='movie'?'primary_release_date.lte':'first_air_date.lte']:today,'vote_count.gte':5});
-     const candidate=recent.results?.[index]||recent.results?.[0];
--    if(candidate) await saveDetail(env,type,await tmdb(env,type+'/'+candidate.id,{append_to_response:'watch/providers,external_ids'}));
--    const stale=await env.DB.prepare("SELECT media_type,tmdb_id FROM watch_availability WHERE region='TR' AND checked_at<? ORDER BY checked_at LIMIT 1").bind(now-86400000).first();
--    if(stale) await saveDetail(env,stale.media_type,await tmdb(env,stale.media_type+'/'+stale.tmdb_id,{append_to_response:'watch/providers,external_ids'}));
--    const state={status:'ok',started,finished:new Date().toISOString(),latest:candidate?type+'-'+candidate.id:null,refreshedPlatforms:stale?1:0,scope:'Recent titles and one stale platform record per run; static full catalogue remains a dated snapshot.'};
-+    const latestUpdated=candidate&&await refreshDetail(env,type,candidate.id);
-+    const stale=await env.DB.prepare(`SELECT media_type,tmdb_id FROM watch_availability AS availability
-+      WHERE region='TR' AND checked_at<? AND NOT EXISTS (
-+        SELECT 1 FROM maintenance_state WHERE id='tmdb-404:'||availability.media_type||':'||availability.tmdb_id
-+        AND CAST(data AS INTEGER)>?
-+      ) ORDER BY checked_at LIMIT 1`).bind(now-86400000,now).first();
-+    const staleUpdated=stale&&await refreshDetail(env,stale.media_type,stale.tmdb_id);
-+    if(stale&&!staleUpdated){
-+      await env.DB.prepare('INSERT INTO maintenance_state VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data')
-+        .bind('tmdb-404:'+stale.media_type+':'+stale.tmdb_id,String(now+86400000)).run();
-+    }
-+    const state={status:'ok',started,finished:new Date().toISOString(),latest:latestUpdated?type+'-'+candidate.id:null,refreshedPlatforms:Number(Boolean(staleUpdated)),skippedMissing:Number(Boolean(candidate&&!latestUpdated))+Number(Boolean(stale&&!staleUpdated)),scope:'Recent titles and one stale platform record per run; static full catalogue remains a dated snapshot.'};
-     await env.DB.prepare('INSERT INTO maintenance_state VALUES(?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data').bind('refresh',JSON.stringify(state)).run();
-     return state;
-   } catch(error) {
