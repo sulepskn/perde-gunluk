@@ -5,24 +5,18 @@ permissions:
 jobs:
   audit:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 5
     steps:
       - name: Inspect public source counts without touching Perde
         shell: bash
         run: |
           node --input-type=module <<'JS'
-          async function call(query, variables={}) {
-            const r=await fetch('https://apis.justwatch.com/graphql',{method:'POST',headers:{'Content-Type':'application/json','User-Agent':'PerdePersonalArchive/1.0'},body:JSON.stringify({query,variables}),signal:AbortSignal.timeout(45000)});
-            if(!r.ok)throw Error('Source HTTP '+r.status);
-            const d=await r.json();if(d.errors)throw Error(JSON.stringify(d.errors));return d.data;
+          const query='query($filter:TitleFilter){popularTitles(country:TR,first:100,filter:$filter,sortBy:POPULAR,sortRandomSeed:0){totalCount edges{node{id content(country:TR,language:tr){title originalReleaseYear}}} pageInfo{hasNextPage endCursor}}}';
+          const filters=[{releaseYear:{min:0,max:9999}},{releaseYear:{min:2101,max:9999}},{releaseYear:{max:1}},{releaseYear:{min:-1,max:1}},{releaseYear:{min:9998,max:10000}}];
+          for(const filter of filters){
+            await new Promise(r=>setTimeout(r,1100));
+            const r=await fetch('https://apis.justwatch.com/graphql',{method:'POST',headers:{'Content-Type':'application/json','User-Agent':'PerdePersonalArchive/1.0'},body:JSON.stringify({query,variables:{filter}}),signal:AbortSignal.timeout(45000)});
+            const d=await r.json();console.log('RANGE_PROBE',JSON.stringify({filter,status:r.status,data:d}));
           }
-          const q='query($filter:TitleFilter){popularTitles(country:TR,first:1,filter:$filter,sortBy:POPULAR,sortRandomSeed:0){totalCount edges{node{id content(country:TR,language:tr){title originalReleaseYear}}} pageInfo{hasNextPage endCursor}}}';
-          const filters=[null,{objectTypes:['MOVIE']},{objectTypes:['MOVIE'],releaseYear:{min:0,max:2100}},{objectTypes:['SHOW']},{objectTypes:['SHOW'],releaseYear:{min:0,max:2100}},{releaseYear:{min:0,max:0}}];
-          for(const filter of filters){await new Promise(r=>setTimeout(r,1100));const d=await call(q,{filter});console.log('SOURCE_COUNT',JSON.stringify({filter,...d.popularTitles}));}
-          const tail='query($after:String,$sort:PopularTitlesSorting!){popularTitles(country:TR,first:100,after:$after,sortBy:$sort,sortRandomSeed:0){totalCount edges{node{id content(country:TR,language:tr){title originalReleaseYear}}} pageInfo{hasNextPage endCursor}}}';
-          const fixed='query($after:String){popularTitles(country:TR,first:100,after:$after,sortBy:POPULAR,sortRandomSeed:0){totalCount edges{node{id content(country:TR,language:tr){title originalReleaseYear}}} pageInfo{hasNextPage endCursor}}}';
-          for(const offset of [1900,43000]){await new Promise(r=>setTimeout(r,1100));try{const d=(await call(fixed,{after:Buffer.from(String(offset)).toString('base64')})).popularTitles;console.log('TAIL_PROBE',JSON.stringify({offset,...d}));}catch(e){console.log('TAIL_ERROR',String(e.message));}}
-          const yearQuery=fixed.replace('sortBy:POPULAR','sortBy:RELEASE_YEAR');
-          try{console.log('YEAR_SORT_PROBE',JSON.stringify(await call(yearQuery,{after:null})));}catch(e){console.log('YEAR_SORT_ERROR',String(e.message));}
           console.log('AUDIT_COMPLETE no personal data or production settings accessed');
           JS
