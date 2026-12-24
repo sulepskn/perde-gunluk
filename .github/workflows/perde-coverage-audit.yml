@@ -7,16 +7,18 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Inspect public source counts without touching Perde
+      - name: Inspect public provider coverage without touching Perde
         shell: bash
         run: |
           node --input-type=module <<'JS'
-          const query='query($filter:TitleFilter){popularTitles(country:TR,first:100,filter:$filter,sortBy:POPULAR,sortRandomSeed:0){totalCount edges{node{id content(country:TR,language:tr){title originalReleaseYear}}} pageInfo{hasNextPage endCursor}}}';
-          const filters=[{releaseYear:{min:0,max:9999}},{releaseYear:{min:2101,max:9999}},{releaseYear:{max:1}},{releaseYear:{min:-1,max:1}},{releaseYear:{min:9998,max:10000}}];
-          for(const filter of filters){
+          const qs=[
+            'query{packages(country:TR,platform:WEB){packageId technicalName clearName}}',
+            'query{popularTitles(country:TR,first:100,filter:{packages:["nfx"]},sortBy:POPULAR){totalCount edges{node{id content(country:TR,language:tr){originalReleaseYear}}}}}',
+            'query{popularTitles(country:TR,first:100,filter:{packages:["nfx"],genres:["ani"]},sortBy:POPULAR){totalCount edges{node{id content(country:TR,language:tr){originalReleaseYear}}}}}'
+          ];
+          for(const query of qs){
             await new Promise(r=>setTimeout(r,1100));
-            const r=await fetch('https://apis.justwatch.com/graphql',{method:'POST',headers:{'Content-Type':'application/json','User-Agent':'PerdePersonalArchive/1.0'},body:JSON.stringify({query,variables:{filter}}),signal:AbortSignal.timeout(45000)});
-            const d=await r.json();console.log('RANGE_PROBE',JSON.stringify({filter,status:r.status,data:d}));
+            const r=await fetch('https://apis.justwatch.com/graphql',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query}),signal:AbortSignal.timeout(45000)});
+            console.log('PROVIDER_PROBE',JSON.stringify({query,status:r.status,data:await r.json()}));
           }
-          console.log('AUDIT_COMPLETE no personal data or production settings accessed');
           JS
