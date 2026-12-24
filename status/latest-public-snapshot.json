@@ -1,8 +1,8 @@
 {
   "execution_origin": "github_actions",
-  "built_at": "2026-12-24T17:57:02.886904+00:00",
+  "built_at": "2026-12-24T23:05:15.614093+00:00",
   "catalogue_date": "2026-12-24",
-  "catalogue_total": 1682551,
+  "catalogue_total": 1682575,
   "imdb_count": 1746883,
   "sources": [
     {
@@ -34,13 +34,13 @@
   "personal_data_accessed": false,
   "platforms": {
     "snapshot": "2026-12-24",
-    "count": 88044,
-    "currently_available": 36193,
+    "count": 88080,
+    "currently_available": 36224,
     "changes": {
       "baseline": false,
-      "entered": 263,
-      "left": 219
+      "entered": 43,
+      "left": 11
     }
   },
-  "source_patch_sha256": "662f12c6b8e6c9fc8d169856a9ec6c5c006abc0714707264777fff8c356f878b"
+  "source_patch_sha256": "b0ca11d5de31ffc7c819498dffa760340ab2eb11e5375d9acc17d258785267d5"
 }
