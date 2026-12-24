@@ -11,14 +11,12 @@ jobs:
         shell: bash
         run: |
           node --input-type=module <<'JS'
-          const qs=[
-            'query{packages(country:TR,platform:WEB){packageId technicalName clearName}}',
-            'query{popularTitles(country:TR,first:100,filter:{packages:["nfx"]},sortBy:POPULAR){totalCount edges{node{id content(country:TR,language:tr){originalReleaseYear}}}}}',
-            'query{popularTitles(country:TR,first:100,filter:{packages:["nfx"],genres:["ani"]},sortBy:POPULAR){totalCount edges{node{id content(country:TR,language:tr){originalReleaseYear}}}}}'
-          ];
-          for(const query of qs){
+          async function read(filter=null){
             await new Promise(r=>setTimeout(r,1100));
-            const r=await fetch('https://apis.justwatch.com/graphql',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query}),signal:AbortSignal.timeout(45000)});
-            console.log('PROVIDER_PROBE',JSON.stringify({query,status:r.status,data:await r.json()}));
+            const query='query($filter:TitleFilter){genres{shortName} popularTitles(country:TR,first:100,filter:$filter,sortBy:POPULAR,sortRandomSeed:0){totalCount edges{node{id content(country:TR,language:tr){title originalReleaseYear genres{shortName}} offers(country:TR,platform:WEB){package{technicalName}}}} pageInfo{hasNextPage endCursor}}}';
+            const r=await fetch('https://apis.justwatch.com/graphql',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({query,variables:{filter}}),signal:AbortSignal.timeout(45000)});
+            const result=await r.json();console.log('RESIDUAL_PROBE',JSON.stringify({filter,status:r.status,data:result}));return result.data;
           }
+          const d=await read();
+          if(d?.genres)await read({excludeGenres:d.genres.map(g=>g.shortName)});
           JS
