@@ -1684,7 +1684,20 @@ diff --git a/perde-daily/src/maintenance.mjs b/perde-daily/src/maintenance.mjs
 diff --git a/perde-daily/src/memory-sql.mjs b/perde-daily/src/memory-sql.mjs
 --- a/perde-daily/src/memory-sql.mjs
 +++ b/perde-daily/src/memory-sql.mjs
-@@ -2,25 +2,75 @@
+@@ -1,26 +1,88 @@
+ import {Buffer} from 'node:buffer';
++export function base64EncodeStream(){
++ const encoder=new TextEncoder();let tail=Buffer.alloc(0);
++ return new TransformStream({
++  transform(chunk,controller){
++   const view=Buffer.from(chunk.buffer,chunk.byteOffset,chunk.byteLength);
++   const bytes=tail.length?Buffer.concat([tail,view]):view,end=bytes.length-bytes.length%3;
++   if(end)controller.enqueue(encoder.encode(bytes.subarray(0,end).toString('base64')));
++   tail=Buffer.from(bytes.subarray(end));
++  },
++  flush(controller){if(tail.length)controller.enqueue(encoder.encode(tail.toString('base64')))}
++ });
++}
  const privateWrite=sql=>/^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql)&&/\b(marks|personal_ratings|user_preferences|platform_corrections|account_bootstrap)\b/i.test(sql);
  export function memoryDatabase(namespace,initSQL,wasm,onReplay=()=>{}){
   const stream=bytes=>new ReadableStream({start(controller){controller.enqueue(bytes);controller.close()}});
@@ -1768,7 +1781,7 @@ diff --git a/perde-daily/src/memory-sql.mjs b/perde-daily/src/memory-sql.mjs
      const op=JSON.parse(text);
      if(!Array.isArray(op.statements)||op.statements.some(s=>!privateWrite(s.sql)))throw Error('Invalid private operation journal');
      db.run('BEGIN');
-@@ -31,25 +81,28 @@
+@@ -31,25 +93,28 @@
       stats.journalReplayed++;
      }catch(e){db.run('ROLLBACK');throw e}
     }
@@ -1789,11 +1802,12 @@ diff --git a/perde-daily/src/memory-sql.mjs b/perde-daily/src/memory-sql.mjs
    // Public metadata is replaceable cache; keep the private snapshot bounded.
    for(const table of ['catalog','perde_metadata','watch_availability','perde_imdb_links']){const n=run('SELECT COUNT(*) AS n FROM '+table).results[0].n;if(n>512)db.run('DELETE FROM '+table)}
 -  db.run('PRAGMA wal_checkpoint;VACUUM;');const bytes=db.export();
+-  const compressed=await new Response(stream(bytes).pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
+-  await namespace.put('archive.sqlite.b64gz',Buffer.from(compressed).toString('base64'),{metadata:{checkpointAt:at,revision:id}});lastSave=Date.now();stats.snapshotWrites++;
 +  // The mutation queue holds the database stable while gzip reads the committed file.
 +  const bytes=db.archiveBytes();
-   const compressed=await new Response(stream(bytes).pipeThrough(new CompressionStream('gzip'))).arrayBuffer();
--  await namespace.put('archive.sqlite.b64gz',Buffer.from(compressed).toString('base64'),{metadata:{checkpointAt:at,revision:id}});lastSave=Date.now();stats.snapshotWrites++;
-+  await namespace.put('archive.sqlite.b64gz',Buffer.from(compressed).toString('base64'),{metadata:{checkpointAt:at,revision:id,...(journalCoverage?{journalCoverage}:{})}});lastSave=Date.now();stats.snapshotWrites++;
++  const encoded=stream(bytes).pipeThrough(new CompressionStream('gzip')).pipeThrough(base64EncodeStream());
++  await namespace.put('archive.sqlite.b64gz',encoded,{metadata:{checkpointAt:at,revision:id,...(journalCoverage?{journalCoverage}:{})}});lastSave=Date.now();stats.snapshotWrites++;
    if(namespace.delete){const old=journals.filter(k=>(k.metadata?.at||at)<at-86400000).slice(0,64);for(const k of old)if(run('SELECT id FROM archive_applied_ops WHERE id=?',[k.name]).results.length){try{await namespace.delete(k.name);journals=journals.filter(x=>x.name!==k.name)}catch{}}}
   }
 - function mutate(statements){const task=queue.catch(()=>{}).then(async()=>{await ready;await reconcile();db.run('BEGIN');let results,committed;try{results=statements.map(s=>run(guarded(s.sql),s.params));const changed=statements.filter((s,i)=>privateWrite(s.sql)&&results[i].meta.changes>0);if(changed.length)committed=await journal(changed);db.run('COMMIT')}catch(e){db.run('ROLLBACK');throw e}if(committed)try{await checkpoint(committed)}catch(e){stats.checkpointError=String(e.message)}return results});queue=task;return task}
@@ -2955,6 +2969,15 @@ new file mode 100644
 diff --git a/perde-daily/tests/durable-journal.test.mjs b/perde-daily/tests/durable-journal.test.mjs
 --- a/perde-daily/tests/durable-journal.test.mjs
 +++ b/perde-daily/tests/durable-journal.test.mjs
+@@ -4,7 +4,7 @@
+ const source=await readFile(new URL('../src/archive-store.mjs',import.meta.url),'utf8'),schema=vm.runInNewContext('(()=>{'+source.slice(source.indexOf('const SCHEMA='),source.indexOf('const IMPORT='))+';return SCHEMA})()');
+ function fixture(){const persistent=new DatabaseSync(':memory:'),values=new Map(),metadata=new Map();let puts=0,lists=0,maxBlob=0;
+  const storage={sql:{exec(sql,...args){args=args.map(x=>x instanceof ArrayBuffer?Buffer.from(x):x);for(const a of args)if(a instanceof Uint8Array)maxBlob=Math.max(maxBlob,a.byteLength);const before=persistent.prepare('SELECT total_changes() AS n').get().n,rows=persistent.prepare(sql).all(...args);return{toArray:()=>rows,rowsRead:rows.length,rowsWritten:persistent.prepare('SELECT total_changes() AS n').get().n-before}}},transactionSync(fn){persistent.exec('BEGIN');try{const r=fn();persistent.exec('COMMIT');return r}catch(e){persistent.exec('ROLLBACK');throw e}}};
+- const kv={values,metadata,get:async k=>values.get(k)||null,getWithMetadata:async k=>({value:values.get(k),metadata:metadata.get(k)}),put:async(k,v,o={})=>{puts++;values.set(k,v);metadata.set(k,o.metadata)},list:async()=>{lists++;return{keys:[...values.keys()].filter(x=>x.startsWith('journal/')).sort().map(name=>({name,metadata:metadata.get(name)})),list_complete:true}},delete:async k=>values.delete(k)};
++ const kv={values,metadata,get:async k=>values.get(k)||null,getWithMetadata:async k=>({value:values.get(k),metadata:metadata.get(k)}),put:async(k,v,o={})=>{puts++;values.set(k,typeof v==='string'?v:await new Response(v).text());metadata.set(k,o.metadata)},list:async()=>{lists++;return{keys:[...values.keys()].filter(x=>x.startsWith('journal/')).sort().map(name=>({name,metadata:metadata.get(name)})),list_complete:true}},delete:async k=>values.delete(k)};
+  return{persistent,storage,kv,puts:()=>puts,lists:()=>lists,maxBlob:()=>maxBlob,open:()=>durableJournalNamespace(kv,storage)};
+ }
+ test('thousands of journal writes use existing SQL instead of any KV put and paginate completely',async()=>{
 @@ -63,3 +63,59 @@
    assert.equal((await a.prepare('SELECT COUNT(*) AS n FROM marks').first()).n,0);assert.equal(f.persistent.prepare('SELECT COUNT(*) AS n FROM perde_durable_journal').get().n,0);
   }finally{f.persistent.close()}
@@ -3083,6 +3106,32 @@ diff --git a/perde-daily/tests/empty-page-continuation.test.mjs b/perde-daily/te
    context.request++;
    timers[0]();
    assert.deepEqual(calls, [true]);
+diff --git a/perde-daily/tests/memory-sql.test.mjs b/perde-daily/tests/memory-sql.test.mjs
+--- a/perde-daily/tests/memory-sql.test.mjs
++++ b/perde-daily/tests/memory-sql.test.mjs
+@@ -1,10 +1,21 @@
+ import test from 'node:test';import assert from 'node:assert/strict';import{readFile}from'node:fs/promises';import{gzipSync}from'node:zlib';import vm from'node:vm';
+ import initSQL from '../vendor/sqlite-runtime.cjs';import{memoryDatabase}from'../src/memory-sql.mjs';
++import {base64EncodeStream} from '../src/memory-sql.mjs';
+ const wasm=new WebAssembly.Module(await readFile(new URL('../vendor/sqlite-runtime.wasm',import.meta.url))),SQL=await initSQL({instantiateWasm(imports,receive){const instance=new WebAssembly.Instance(wasm,imports);receive(instance);return instance.exports}});
+ const source=await readFile(new URL('../src/archive-store.mjs',import.meta.url),'utf8'),schema=vm.runInNewContext('(()=>{'+source.slice(source.indexOf('const SCHEMA='),source.indexOf('const IMPORT='))+';return SCHEMA})()');
+-function fixture(){const db=new SQL.Database();db.run(schema.join(';'));const initial=Buffer.from(gzipSync(db.export())).toString('base64');db.close();const values=new Map([['archive.sqlite.b64gz',initial]]),metadata=new Map([['archive.sqlite.b64gz',{checkpointAt:Date.now()}]]);const ns={values,metadata,hidden:new Set(),reads:0,lists:0,failWrites:false,async get(k){this.reads++;return values.get(k)||null},async getWithMetadata(k){this.reads++;return{value:values.get(k),metadata:metadata.get(k)}},async list(){this.lists++;return{keys:[...values.keys()].filter(k=>k.startsWith('journal/')&&!this.hidden.has(k)).sort().map(name=>({name,metadata:metadata.get(name)})),list_complete:true}},async put(k,v,options={}){if(this.failWrites)throw Error('storage unavailable');values.set(k,v);metadata.set(k,options.metadata)},async delete(k){values.delete(k);metadata.delete(k)}};return{ns,open:()=>memoryDatabase(ns,initSQL,wasm)}}
++function fixture(){const db=new SQL.Database();db.run(schema.join(';'));const initial=Buffer.from(gzipSync(db.export())).toString('base64');db.close();const values=new Map([['archive.sqlite.b64gz',initial]]),metadata=new Map([['archive.sqlite.b64gz',{checkpointAt:Date.now()}]]);const ns={values,metadata,hidden:new Set(),reads:0,lists:0,failWrites:false,async get(k){this.reads++;return values.get(k)||null},async getWithMetadata(k){this.reads++;return{value:values.get(k),metadata:metadata.get(k)}},async list(){this.lists++;return{keys:[...values.keys()].filter(k=>k.startsWith('journal/')&&!this.hidden.has(k)).sort().map(name=>({name,metadata:metadata.get(name)})),list_complete:true}},async put(k,v,options={}){if(this.failWrites)throw Error('storage unavailable');values.set(k,typeof v==='string'?v:await new Response(v).text());metadata.set(k,options.metadata)},async delete(k){values.delete(k);metadata.delete(k)}};return{ns,open:()=>memoryDatabase(ns,initSQL,wasm)}}
+ const upsert="INSERT INTO marks VALUES(?,?,?,?,?,?) ON CONFLICT(user_id,kind,item_id) DO UPDATE SET data=excluded.data,active=excluded.active,updated_at=excluded.updated_at";
+ const params=(id,at,title=id)=>['perde-household','watched',id,JSON.stringify({id,title}),1,at];
++
++test('checkpoint encoding keeps the existing base64 format across unaligned bounded chunks',async()=>{
++ for(const size of [0,1,2,3,65537,1048579]){
++  const bytes=Buffer.alloc(size);for(let i=0;i<size;i++)bytes[i]=i%251;
++  let at=0;
++  const input=new ReadableStream({pull(c){if(at===size){c.close();return}const end=Math.min(size,at+65537);c.enqueue(bytes.subarray(at,end));at=end}});
++  const result=await new Response(input.pipeThrough(base64EncodeStream())).text();
++  assert.equal(result,bytes.toString('base64'));
++ }
++});
+ test('warm archive reads do not reread storage and uncheckpointed writes survive reopening',async()=>{const f=fixture(),a=f.open();await a.ready;const reads=f.ns.reads;for(let i=0;i<20;i++)await a.prepare('SELECT COUNT(*) AS n FROM marks').all();assert.equal(f.ns.reads,reads);await a.prepare(upsert).bind(...params('movie-1',10)).all();assert.equal(a.stats.journalWrites,1);assert.equal(a.stats.snapshotWrites,0);const b=f.open();await b.ready;assert.equal((await b.prepare('SELECT COUNT(*) AS n FROM marks').first()).n,1);assert.equal(b.stats.journalReplayed,1)});
+ test('a missing older journal is recovered after a later stale checkpoint',async()=>{const f=fixture(),a=f.open();await a.ready;await a.prepare(upsert).bind(...params('movie-1',10)).all();const old=[...f.ns.values.keys()].find(x=>x.startsWith('journal/'));f.ns.hidden.add(old);f.ns.metadata.set('archive.sqlite.b64gz',{checkpointAt:0});const b=f.open();await b.ready;await b.prepare(upsert).bind(...params('movie-2',20)).all();assert.equal(b.stats.snapshotWrites,1);f.ns.hidden.clear();const c=f.open();await c.ready;assert.deepEqual((await c.prepare('SELECT item_id FROM marks ORDER BY item_id').all()).results.map(x=>x.item_id),['movie-1','movie-2'])});
+ test('late replay cannot overwrite a newer change to the same record',async()=>{const f=fixture(),a=f.open();await a.ready;await a.prepare(upsert).bind(...params('movie-1',10,'older')).all();const old=[...f.ns.values.keys()].find(x=>x.startsWith('journal/'));f.ns.hidden.add(old);f.ns.metadata.set('archive.sqlite.b64gz',{checkpointAt:0});const b=f.open();await b.ready;await b.prepare(upsert).bind(...params('movie-1',20,'newer')).all();f.ns.hidden.clear();const c=f.open();await c.ready;assert.equal(JSON.parse((await c.prepare('SELECT data FROM marks').first()).data).title,'newer')});
 diff --git a/perde-daily/tests/native-archive-copy.test.mjs b/perde-daily/tests/native-archive-copy.test.mjs
 new file mode 100644
 --- /dev/null
