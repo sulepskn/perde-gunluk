@@ -1,0 +1,29 @@
+name: Perde public source coverage audit
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Inspect public source counts without touching Perde
+        shell: bash
+        run: |
+          node --input-type=module <<'JS'
+          async function call(query, variables={}) {
+            const r=await fetch('https://apis.justwatch.com/graphql',{method:'POST',headers:{'Content-Type':'application/json','User-Agent':'PerdePersonalArchive/1.0'},body:JSON.stringify({query,variables}),signal:AbortSignal.timeout(45000)});
+            if(!r.ok)throw Error('Source HTTP '+r.status);
+            const d=await r.json();if(d.errors)throw Error(JSON.stringify(d.errors));return d.data;
+          }
+          const schema=await call('{__schema{queryType{name}} __type(name:"TitleFilter"){inputFields{name type{kind name ofType{kind name}}}}}');
+          console.log('FILTER_SCHEMA',JSON.stringify(schema));
+          const root=await call('query($name:String!){__type(name:$name){fields{name args{name type{kind name ofType{kind name}}}}}}',{name:schema.__schema.queryType.name});
+          const field=root.__type.fields.find(x=>x.name==='popularTitles');console.log('POPULAR_ARGUMENTS',JSON.stringify(field));
+          const sort=field.args.find(x=>x.name==='sortBy');const sortName=sort.type.name||sort.type.ofType.name;
+          console.log('SORT_SCHEMA',JSON.stringify(await call('query($name:String!){__type(name:$name){enumValues{name}}}',{name:sortName})));
+          const q='query($filter:TitleFilter){popularTitles(country:TR,first:1,filter:$filter,sortBy:POPULAR,sortRandomSeed:0){totalCount edges{node{id content(country:TR,language:tr){title originalReleaseYear}}} pageInfo{hasNextPage endCursor}}}';
+          const filters=[null,{objectTypes:['MOVIE']},{objectTypes:['MOVIE'],releaseYear:{min:0,max:2100}},{objectTypes:['SHOW']},{objectTypes:['SHOW'],releaseYear:{min:0,max:2100}},{releaseYear:{min:0,max:0}}];
+          for(const filter of filters){await new Promise(r=>setTimeout(r,1100));const d=await call(q,{filter});console.log('SOURCE_COUNT',JSON.stringify({filter,...d.popularTitles}));}
+          console.log('AUDIT_COMPLETE no personal data or production settings accessed');
+          JS
