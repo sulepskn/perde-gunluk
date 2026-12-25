@@ -1,6 +1,6 @@
 {
   "execution_origin": "github_actions",
-  "built_at": "2026-12-25T18:00:25.154646+00:00",
+  "built_at": "2026-12-25T22:42:31.141945+00:00",
   "catalogue_date": "2026-12-25",
   "catalogue_total": 1682844,
   "imdb_count": 1747137,
@@ -38,8 +38,8 @@
     "currently_available": 36432,
     "changes": {
       "baseline": false,
-      "entered": 585,
-      "left": 341
+      "entered": 0,
+      "left": 0
     }
   },
   "source_patch_sha256": "01da6041d0ec318b419c3827a7c59f61958e74fd21885154fd539c5508acdea4"
