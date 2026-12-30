@@ -1,45 +1,45 @@
 {
   "execution_origin": "github_actions",
-  "built_at": "2026-12-29T23:02:00.002260+00:00",
-  "catalogue_date": "2026-12-29",
-  "catalogue_total": 1684439,
-  "imdb_count": 1749195,
+  "built_at": "2026-12-30T20:47:55.149737+00:00",
+  "catalogue_date": "2026-12-30",
+  "catalogue_total": 1685064,
+  "imdb_count": 1749392,
   "sources": [
     {
-      "url": "https://files.tmdb.org/p/exports/movie_ids_12_29_2026.json.gz",
-      "sha256": "5d37876e8390c60b3c248dbc18174e60f24fa724eee0ae9d457a8d2e50963f97",
-      "last_modified": "Tue, 29 Dec 2026 07:17:15 GMT"
+      "url": "https://files.tmdb.org/p/exports/movie_ids_12_30_2026.json.gz",
+      "sha256": "92137f21b0a4836bc3ed1330daa3df8187fff55a821998f3ec3c43d7ff52fb8c",
+      "last_modified": "Wed, 30 Dec 2026 07:17:14 GMT"
     },
     {
-      "url": "https://files.tmdb.org/p/exports/adult_movie_ids_12_29_2026.json.gz",
-      "sha256": "1edbaf55e0f03b10c4608a0d23bf0b40a558b930b765cd418526f2d45abe834e",
-      "last_modified": "Tue, 29 Dec 2026 07:40:06 GMT"
+      "url": "https://files.tmdb.org/p/exports/adult_movie_ids_12_30_2026.json.gz",
+      "sha256": "27c13251aa264912c64a6f897b2ffe1721c90ddd24f5070b12324c3c5a2b5cb9",
+      "last_modified": "Wed, 30 Dec 2026 07:40:05 GMT"
     },
     {
-      "url": "https://files.tmdb.org/p/exports/tv_series_ids_12_29_2026.json.gz",
-      "sha256": "77983a2b30340fe53d80a8b4b52d5ebe8dd23c49c6c133612ae81961980e89ab",
-      "last_modified": "Tue, 29 Dec 2026 07:10:05 GMT"
+      "url": "https://files.tmdb.org/p/exports/tv_series_ids_12_30_2026.json.gz",
+      "sha256": "38e9207c553d534eede7ba1384392f0ad920434203c2aaf86b4cf3754107bd04",
+      "last_modified": "Wed, 30 Dec 2026 07:10:07 GMT"
     },
     {
-      "url": "https://files.tmdb.org/p/exports/adult_tv_series_ids_12_29_2026.json.gz",
-      "sha256": "c4e5abc7937195313caa32a3b5180ba3d94195063c2079d1b72344ec9a89bfc4",
-      "last_modified": "Tue, 29 Dec 2026 07:45:04 GMT"
+      "url": "https://files.tmdb.org/p/exports/adult_tv_series_ids_12_30_2026.json.gz",
+      "sha256": "e933b03fc2f32d97c68a8cd9e0e605f19d768fb64f19ddcfc158850f15acfd8b",
+      "last_modified": "Wed, 30 Dec 2026 07:45:03 GMT"
     },
     {
       "url": "https://datasets.imdbws.com/title.ratings.tsv.gz",
-      "sha256": "0a9cb4a45e51f876066f34e191f8333262e0a4a82c90175379905151ccf745c5",
-      "last_modified": "Tue, 29 Dec 2026 00:53:00 GMT"
+      "sha256": "9be5e7698bcb1ea455da10b53609ab3c270caf081d79e9c6317fdb893f68fc68",
+      "last_modified": "Wed, 30 Dec 2026 00:42:45 GMT"
     }
   ],
   "personal_data_accessed": false,
   "platforms": {
-    "snapshot": "2026-12-29",
-    "count": 91595,
-    "currently_available": 36005,
+    "snapshot": "2026-12-30",
+    "count": 92408,
+    "currently_available": 36009,
     "changes": {
       "baseline": false,
-      "entered": 0,
-      "left": 0
+      "entered": 242,
+      "left": 254
     }
   },
   "source_patch_sha256": "01da6041d0ec318b419c3827a7c59f61958e74fd21885154fd539c5508acdea4"
